@@ -1,0 +1,12 @@
+[package]
+name = "harbor-derp-go-oracle-client"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+harbor-derp = { path = "../../../crates/harbor-derp" }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

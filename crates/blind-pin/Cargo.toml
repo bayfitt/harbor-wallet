@@ -1,0 +1,46 @@
+[package]
+name = "blind-pin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+harbor-net = { path = "../harbor-net", default-features = false }
+aes = { version = "0.9", optional = true }
+base64 = { version = "0.22", optional = true }
+getrandom = { version = "0.4", optional = true }
+hmac = { version = "0.13", optional = true }
+k256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdsa"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
+subtle = { version = "2", optional = true }
+zeroize = { version = "1.8", features = ["derive"], optional = true }
+
+[features]
+default = []
+testnet4 = ["harbor-net/testnet4"]
+regtest = ["harbor-net/regtest"]
+signet = ["harbor-net/signet"]
+mainnet = ["harbor-net/mainnet"]
+experimental-jade = [
+    "dep:aes",
+    "dep:base64",
+    "dep:getrandom",
+    "dep:hmac",
+    "dep:k256",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:zeroize",
+]
+experimental-server = ["experimental-jade"]
+
+[[bin]]
+name = "harbor-pin"
+path = "src/bin/harbor-pin.rs"
+required-features = ["experimental-server"]
+
+[dev-dependencies]
+serde_json = "1"

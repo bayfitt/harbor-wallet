@@ -1,0 +1,18 @@
+[package]
+name = "payment-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+testnet4 = ["harbor-net/testnet4", "wallet-keys/testnet4", "private-payments/testnet4", "qr-codec/testnet4"]
+regtest = ["harbor-net/regtest", "wallet-keys/regtest", "private-payments/regtest", "qr-codec/regtest"]
+signet = ["harbor-net/signet", "wallet-keys/signet", "private-payments/signet", "qr-codec/signet"]
+mainnet = ["harbor-net/mainnet", "wallet-keys/mainnet", "private-payments/mainnet", "qr-codec/mainnet"]
+
+[dependencies]
+harbor-net = { path = "../harbor-net", default-features = false }
+wallet-keys = { path = "../wallet-keys", default-features = false }
+private-payments = { path = "../private-payments", default-features = false }
+qr-codec = { path = "../qr-codec", default-features = false }

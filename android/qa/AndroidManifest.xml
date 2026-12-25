@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.harbor.testnet.qa">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36"/>
+    <application android:label="Harbor emulator checks" android:allowBackup="false" />
+    <instrumentation android:name=".PhoneChecks" android:targetPackage="org.harbor.wallet"/>
+</manifest>

@@ -1,0 +1,23 @@
+[package]
+name = "multisig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+testnet4 = ["harbor-net/testnet4"]
+regtest = ["harbor-net/regtest"]
+signet = ["harbor-net/signet"]
+mainnet = ["harbor-net/mainnet"]
+
+[dependencies]
+harbor-net = { path = "../harbor-net", default-features = false }
+wallet-keys = {path="../wallet-keys"}
+chain = {path="../chain"}
+wallet-policy = {path="../wallet-policy"}
+sha2 = "0.11"
+hex = "0.4"
+thiserror = "2"
+k256 = {version="=0.14.0",features=["arithmetic","ecdsa"]}
+

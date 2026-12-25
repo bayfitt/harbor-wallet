@@ -1,0 +1,21 @@
+[package]
+name = "vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chain = { path = "../chain" }
+harbor-net = { path = "../harbor-net" }
+hex = "0.4"
+k256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+sha2 = "0.11"
+thiserror = "2"
+wallet-keys = { path = "../wallet-keys" }
+
+[features]
+default = []
+regtest = ["harbor-net/regtest"]
+signet = ["harbor-net/signet"]
+mainnet = ["harbor-net/mainnet"]
+

@@ -1,0 +1,24 @@
+[package]
+name="harbor-i2p"
+version.workspace=true
+license.workspace=true
+edition.workspace=true
+description="Private in-process outbound I2P adapter and signed router bootstrap"
+
+[dependencies]
+emissary-core={version="=0.4.0",default-features=false,features=["std","events"]}
+flate2={version="1",default-features=false,features=["rust_backend"]}
+zip={version="=9.9.0",default-features=false,features=["deflate-flate2"]}
+rsa={version="=0.10.0",default-features=false,features=["std","encoding","pkcs1v15"]}
+sha2="0.11"
+rand={version="0.10",features=["thread_rng"]}
+getrandom="0.4"
+data-encoding="2"
+base64="0.22"
+tokio={version="1",features=["net","rt","sync","io-util","time","macros"]}
+zeroize="1.8"
+futures={version="0.3",default-features=false,features=["std","async-await"]}
+
+[dev-dependencies]
+tracing="0.1"
+hex="0.4"

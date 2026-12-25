@@ -1,0 +1,26 @@
+[package]
+name = "core-oracle"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+testnet4 = ["chain/testnet4", "consensus/testnet4", "wallet-keys/testnet4", "multisig/testnet4", "harbor-net/testnet4"]
+regtest = ["chain/regtest", "consensus/regtest", "wallet-keys/regtest", "multisig/regtest", "harbor-net/regtest"]
+signet = ["chain/signet", "consensus/signet", "wallet-keys/signet", "multisig/signet", "harbor-net/signet"]
+mainnet = ["chain/mainnet", "consensus/mainnet", "wallet-keys/mainnet", "multisig/mainnet", "harbor-net/mainnet"]
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+getrandom = "0.4"
+hex = "0.4"
+base64 = "0.22"
+wallet-keys = {path="../wallet-keys"}
+multisig = {path="../multisig"}
+chain = {path="../chain"}
+consensus = {path="../consensus",features=["test-support"]}
+sha2 = "0.10"
+harbor-net = {path="../harbor-net"}

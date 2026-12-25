@@ -1,0 +1,9 @@
+[package]
+name="fruit-pack"
+edition.workspace=true
+version.workspace=true
+license="MIT"
+publish=false
+
+[dependencies]
+png="=0.18.1"

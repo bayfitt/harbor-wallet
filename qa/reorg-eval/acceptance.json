@@ -1,0 +1,191 @@
+{
+  "schema": 1,
+  "description": "Focused acceptance gates for branch selection, wallet reorg recovery, deployed-mainnet BIP352, key encryption, QR exchange and app-model tests.",
+  "required_profiles": ["testnet4", "regtest", "signet", "mainnet"],
+  "packages": ["chain", "sync-engine", "wallet-state", "proof-node", "private-payments", "wallet-keys", "airgap", "wallet-view", "app"],
+  "requirements": [
+    {
+      "id": "chain.common-ancestor-greater-work",
+      "profile": "regtest",
+      "package": "chain",
+      "test_pattern": "common_ancestor_candidate_preserves_prefix_and_selects_strictly_more_work",
+      "evidence": "A validated candidate from the local common ancestor replaces the active branch only with strictly greater work."
+    },
+    {
+      "id": "chain.equal-or-lower-work-is-ignored",
+      "profile": "regtest",
+      "package": "chain",
+      "test_pattern": "common_ancestor_candidate_with_less_work_is_not_adopted",
+      "evidence": "A non-winning candidate does not mutate the active chain."
+    },
+    {
+      "id": "chain.invalid-candidate-is-atomic",
+      "profile": "regtest",
+      "package": "chain",
+      "test_pattern": "invalid_common_ancestor_candidate_leaves_active_chain_unchanged",
+      "evidence": "An invalid candidate suffix leaves the original branch untouched."
+    },
+    {
+      "id": "chain.trusted-context-preserved",
+      "profile": "regtest",
+      "package": "chain",
+      "test_pattern": "trusted_context_reorg_requires_same_anchor_and_enough_mtp_history",
+      "evidence": "Reorg validation preserves the trusted snapshot context and required MTP history."
+    },
+    {
+      "id": "wallet.old-branch-removed-and-new-branch-replayed",
+      "profile": "regtest",
+      "package": "wallet-state",
+      "test_pattern": "higher_work_shorter_branch_rewinds_and_replays_atomically",
+      "evidence": "A shorter higher-work branch removes old-only outputs and replays replacement receives and spends."
+    },
+    {
+      "id": "wallet.transition-bound-to-old-tip",
+      "profile": "regtest",
+      "package": "wallet-state",
+      "test_pattern": "reorg_transition_is_bound_to_old_tip_and_full_replacement",
+      "evidence": "The transition is bound to the old tip and cannot be used for a partial or stale replacement."
+    },
+    {
+      "id": "wallet.encrypted-session-reopens-reorg",
+      "profile": "regtest",
+      "package": "wallet-state",
+      "test_pattern": "encrypted_session_accept_reopens_reorged_ledger",
+      "evidence": "A reorg batch passes through Session::accept and the encrypted wallet reopens with the replacement tip and ledger."
+    },
+    {
+      "id": "sync.locator-selects-common-ancestor",
+      "profile": "regtest",
+      "package": "sync-engine",
+      "test_pattern": "p2p_locator_selects_a_non_tip_common_ancestor",
+      "evidence": "A stepped P2P locator includes and resolves a non-tip common ancestor."
+    },
+    {
+      "id": "sync.reorg-history-and-state-anchor-reopen",
+      "profile": "regtest",
+      "package": "sync-engine",
+      "test_pattern": "selected_reorg_headers_and_state_anchor_reopen_at_the_new_branch_tip",
+      "evidence": "A deterministic higher-work branch commit replaces durable headers and a staged state anchor; History reopens with the old wallet tip authorized by the pending replay marker."
+    },
+    {
+      "id": "sync.reorg-wallet-replay-and-old-output-removal",
+      "profile": "regtest",
+      "package": "sync-engine",
+      "test_pattern": "durable_reorg_rebuild_replays_wallet_and_removes_old_branch_outputs",
+      "evidence": "The sync engine rebuilds state from deterministic replacement blocks, sends a bounded reorg transition, removes old-branch outputs and activity, replays replacement receives, and reopens the encrypted wallet at the new tip."
+    },
+    {
+      "id": "sync.accepted-checkpoint-tip-is-preserved",
+      "profile": "regtest",
+      "package": "sync-engine",
+      "test_pattern": "candidate_cannot_reorg_before_the_accepted_checkpoint_tip",
+      "evidence": "A candidate may not diverge before the accepted checkpoint tip, even when it shares the older header-context anchor."
+    },
+    {
+      "id": "sync.accumulator-checkpoint-reorg-reopens-history",
+      "profile": "regtest",
+      "package": "sync-engine",
+      "test_pattern": "accumulator_checkpoint_reorg_reopens_full_header_history",
+      "evidence": "A proof-source reorg keeps the accepted checkpoint prefix and persists the full genesis-based header history needed by accumulator mode after restart."
+    },
+    {
+      "id": "silent-payments.mainnet-official-sending-vectors",
+      "profile": "mainnet",
+      "package": "private-payments",
+      "test_pattern": "bip352_official_sending_vectors",
+      "evidence": "The BIP352 sender calculation matches checked-in official vectors when compiled with the Mainnet profile."
+    },
+    {
+      "id": "silent-payments.mainnet-official-receiving-vectors",
+      "profile": "mainnet",
+      "package": "private-payments",
+      "test_pattern": "bip352_official_receiving_vectors_and_k8",
+      "test_filter": "bip352_official_receiving_vectors_and_k8",
+      "optimized_test": true,
+      "evidence": "The BIP352 receiver scanner matches official receiving vectors, including the maximum tested k value, under the Mainnet profile."
+    },
+    {
+      "id": "silent-payments.mainnet-address-vector",
+      "profile": "mainnet",
+      "package": "private-payments",
+      "test_pattern": "bip352_address_matches_official_vector",
+      "evidence": "A Mainnet-profile `sp` address matches the official BIP352 vector and round-trips through the address parser."
+    },
+    {
+      "id": "silent-payments.mainnet-coin-type-path",
+      "profile": "mainnet",
+      "package": "private-payments",
+      "test_pattern": "bip352_active_profile_address_roundtrip_and_safety_guards",
+      "evidence": "The active-profile Silent Payment derivation follows coin type 0 on Mainnet and coin type 1 on test profiles."
+    },
+    {
+      "id": "wallet-password.mainnet-128-bit-qr-roundtrip",
+      "profile": "mainnet",
+      "package": "airgap",
+      "test_pattern": "wallet_password_qr_is_versioned_canonical_and_screen_bound",
+      "evidence": "A canonical versioned wallet-password QR round-trips through the camera decoder and is rejected by payment and malformed-input readers."
+    },
+    {
+      "id": "wallet-password.mainnet-long-password-limit",
+      "profile": "mainnet",
+      "package": "wallet-keys",
+      "test_pattern": "long_wallet_password_limit_matches_the_grant_length_field",
+      "evidence": "Wallet encryption accepts the documented 65,535-byte maximum and rejects longer inputs before Argon2."
+    },
+    {
+      "id": "wallet-password.mainnet-vault-grant-limit",
+      "profile": "mainnet",
+      "package": "wallet-state",
+      "test_pattern": "password_grant_envelope_length_matches_u16_password_limit",
+      "evidence": "The wallet vault accepts only HBP1 grant lengths that can exactly represent a 16-bit password length and rejects oversized grants."
+    },
+    {
+      "id": "wallet-password.mainnet-128-bit-deterministic-generator",
+      "profile": "mainnet",
+      "package": "app",
+      "test_pattern": "generated_password_uses_exactly_128_bits_and_canonical_hex",
+      "evidence": "A deterministic 16-byte entropy vector encodes to exactly 32 lowercase hexadecimal characters, preserving all 128 bits."
+    },
+    {
+      "id": "wallet-password.mainnet-os-generator",
+      "profile": "mainnet",
+      "package": "app",
+      "test_pattern": "os_generator_returns_a_32_character_password",
+      "evidence": "The OS CSPRNG path returns the canonical 32-character generated wallet password."
+    },
+    {
+      "id": "wallet-password.mainnet-scan-unlock",
+      "profile": "mainnet",
+      "package": "app",
+      "test_pattern": "generated_wallet_password_qr_unlocks_the_same_wallet",
+      "extra_features": ["app/unified-android"],
+      "test_filter": "generated_wallet_password_qr_unlocks_the_same_wallet",
+      "evidence": "The Locked screen exposes the password QR scan action; the app model displays the generated credential and unlocks the matching wallet from its scanned QR payload."
+    },
+    {
+      "id": "wallet-password.mainnet-manual-entry-unlock",
+      "profile": "mainnet",
+      "package": "app",
+      "test_pattern": "user_entered_wallet_password_unlocks_the_same_wallet",
+      "extra_features": ["app/unified-android"],
+      "test_filter": "user_entered_wallet_password_unlocks_the_same_wallet",
+      "evidence": "A user-selected password is confirmed during setup, rejects a wrong typed password after lock, and unlocks the same watch-only wallet through the Mainnet Android build."
+    },
+    {
+      "id": "wallet-password.mainnet-qr-rendering",
+      "profile": "mainnet",
+      "package": "wallet-view",
+      "test_pattern": "wallet_password_qr_payload_is_renderable",
+      "evidence": "The wallet view can convert the versioned credential payload into a local high-contrast QR image."
+    },
+    {
+      "id": "wallet-signing.mainnet-local-single-signature",
+      "profile": "mainnet",
+      "package": "app",
+      "test_pattern": "send_reviews_and_signs_a_data_only_payment_with_verified_change",
+      "extra_features": ["app/unified-android"],
+      "test_filter": "send_reviews_and_signs_a_data_only_payment_with_verified_change",
+      "evidence": "The Mainnet app flow creates a local single-signature wallet on the phone, builds a reviewed payment with verified change, and signs it using the local account key."
+    }
+  ]
+}

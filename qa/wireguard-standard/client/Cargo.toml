@@ -1,0 +1,11 @@
+[package]
+name = "harbor-wg-go-interop-client"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+harbor-tunnel = { path = "../../../crates/harbor-tunnel" }

@@ -1,0 +1,21 @@
+[package]
+name = "chain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["neutrino"]
+testnet4 = ["harbor-net/testnet4"]
+signet = ["harbor-net/signet"]
+regtest = ["harbor-net/regtest"]
+mainnet = ["harbor-net/mainnet"]
+neutrino = []
+utreexo = ["dep:rustreexo"]
+
+[dependencies]
+harbor-net = { path = "../harbor-net", default-features = false }
+rustreexo = { version = "0.7", optional = true }
+serde_json = "1"
+sha2 = "0.10"
+siphasher = "1"

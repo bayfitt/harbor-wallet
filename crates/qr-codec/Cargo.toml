@@ -1,0 +1,23 @@
+[package]
+name = "qr-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+testnet4 = ["harbor-net/testnet4", "wallet-keys/testnet4"]
+regtest = ["harbor-net/regtest", "wallet-keys/regtest"]
+signet = ["harbor-net/signet", "wallet-keys/signet"]
+mainnet = ["harbor-net/mainnet", "wallet-keys/mainnet"]
+
+[dependencies]
+zeroize="1.8"
+harbor-net = { path = "../harbor-net", default-features = false }
+minicbor = { version = "=2.3.1", features = ["std"] }
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+ur = { version = "=0.5.2", default-features = false, features = ["std"] }
+bs58 = { version = "=0.5.1", features = ["check"] }
+base64 = "=0.22.1"
+wallet-keys = { path = "../wallet-keys", default-features = false }
+

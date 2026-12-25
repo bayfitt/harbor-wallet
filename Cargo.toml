@@ -1,0 +1,58 @@
+[workspace]
+members = ["crates/*", "ports/headscale_mini/control-proto", "ports/headscale_mini/peer-wire", "ports/headscale_mini/reader-kem"]
+exclude = ["ports/arti"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+codegen-units = 1
+strip = "debuginfo"
+overflow-checks = true
+lto = "thin"
+
+[profile.server]
+inherits = "release"
+opt-level = 2
+codegen-units = 16
+lto = false
+
+# Keep large generic router futures in manageable codegen units for local
+# builds. Dependency crypto code still uses the parent optimization level.
+[profile.server.package.harbor-i2p]
+codegen-units = 96
+opt-level = 1
+
+[profile.server.package.transport]
+codegen-units = 96
+opt-level = 1
+
+[profile.android]
+inherits = "release"
+opt-level = "s"
+lto = false
+codegen-units = 4
+
+[profile.android.package.harbor-i2p]
+codegen-units = 96
+
+[profile.android.package.transport]
+codegen-units = 96
+
+# Local API port of four crates from Arti 0.49.0. See ports/arti/README.md.
+[patch.crates-io]
+tor-llcrypto = { path="ports/arti/tor-llcrypto-0.49.0" }
+tor-key-forge = { path="ports/arti/tor-key-forge-0.49.0" }
+tor-keymgr = { path="ports/arti/tor-keymgr-0.49.0" }
+tor-dirmgr = { path="ports/arti/tor-dirmgr-0.49.0" }

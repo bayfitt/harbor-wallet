@@ -1,0 +1,16 @@
+[package]
+name = "android-glue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+harbor-net = {path = "../harbor-net", default-features = false}
+
+[features]
+default = []
+testnet4 = ["harbor-net/testnet4"]
+regtest = ["harbor-net/regtest"]
+signet = ["harbor-net/signet"]
+mainnet = ["harbor-net/mainnet"]

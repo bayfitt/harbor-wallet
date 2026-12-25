@@ -1,0 +1,55 @@
+[package]
+name = "transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+control-proto = { path = "../../ports/headscale_mini/control-proto" }
+reader-kem = { path = "../../ports/headscale_mini/reader-kem" }
+k256={version="=0.14.0", default-features=false,features=["ecdsa","std"],optional=true}
+harbor-pq = {path="../harbor-pq"}
+harbor-control = {path="../harbor-control"}
+harbor-i2p = {path="../harbor-i2p"}
+harbor-tunnel = {path="../harbor-tunnel"}
+harbor-derp = {path="../harbor-derp"}
+tokio-rustls = {version="0.26.4", default-features=false}
+hmac = "0.13"
+sha2 = "0.11"
+harbor-net = { path = "../harbor-net", default-features = false }
+rustix={version="1",features=["fs"],optional=true}
+arti-client = { version = "=0.49.0", default-features = false, features = ["tokio", "rustls", "onion-service-client"] }
+tokio = { version = "1", features = ["rt-multi-thread","time","io-util","net","sync","macros"] }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std","tls12"] }
+webpki-roots = "1"
+wallet-policy = { path = "../wallet-policy" }
+serde = {version="1",features=["derive"]}
+hex = "0.4"
+getrandom = "0.4"
+tor-hscrypto = {version="=0.49.0", default-features=false}
+ed25519-dalek = {version="3", features=["alloc","pkcs8","zeroize"]}
+zeroize="1.8"
+tor-rtcompat = { version = "=0.49.0", default-features = false, features = ["tokio","rustls"] }
+httparse = "1.10"
+serde_json = {version="1",features=["raw_value"]}
+tor-hsservice = {version="=0.49.0",default-features=false,optional=true}
+tor-hsrproxy = {version="=0.49.0",default-features=false,optional=true}
+safelog = {version="=0.10.2",optional=true}
+
+[features]
+default = []
+testnet4 = ["harbor-net/testnet4"]
+regtest = ["harbor-net/regtest"]
+signet = ["harbor-net/signet"]
+mainnet = ["harbor-net/mainnet"]
+onion-host = ["dep:k256","dep:rustix","arti-client/onion-service-service","dep:tor-hsservice","dep:tor-hsrproxy","dep:safelog"]
+
+[[bin]]
+name="harbor-onion"
+path="src/bin/harbor-onion.rs"
+required-features=["onion-host"]
+
+[dev-dependencies]
+chain={path="../chain"}
+tempfile="3"

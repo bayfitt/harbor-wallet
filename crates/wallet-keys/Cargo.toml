@@ -1,0 +1,29 @@
+[package]
+name = "wallet-keys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+testnet4 = ["harbor-net/testnet4"]
+regtest = ["harbor-net/regtest"]
+signet = ["harbor-net/signet"]
+mainnet = ["harbor-net/mainnet"]
+
+[dependencies]
+harbor-net = { path = "../harbor-net", default-features = false }
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+bip39 = { version = "=3.0.0", features = ["zeroize"] }
+chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
+getrandom = "0.3"
+hmac = "0.13"
+k256 = { version = "=0.14.0", features = ["arithmetic", "ecdsa", "schnorr"] }
+ripemd = "0.2"
+sha2 = "0.11"
+zeroize = { version = "1.8", features = ["derive"] }
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+hex = "0.4"
+serde_json = "1"

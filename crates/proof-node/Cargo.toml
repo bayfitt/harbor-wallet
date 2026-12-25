@@ -1,0 +1,28 @@
+[package]
+name = "proof-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+testnet4 = ["harbor-net/testnet4"]
+regtest = ["harbor-net/regtest"]
+signet = ["harbor-net/signet"]
+mainnet = ["harbor-net/mainnet"]
+
+[dependencies]
+harbor-net = { path = "../harbor-net", default-features = false }
+chain = {path="../chain"}
+bootstrap = {path="../bootstrap"}
+consensus = {path="../consensus"}
+wallet-policy = {path="../wallet-policy"}
+rustreexo = "=0.7.0"
+sha2 = "0.11"
+thiserror = "2"
+hex = "0.4"
+
+[dev-dependencies]
+tempfile="3"
+k256={version="0.14",features=["ecdsa"]}
+consensus = { path = "../consensus", features = ["test-support"] }

@@ -1,0 +1,43 @@
+        <activity android:name="org.harbor.testnet.NetworkPicker" android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name="org.harbor.testnet.Testnet4Activity"
+            android:process=":testnet4" android:exported="false" android:launchMode="singleTop"
+            android:configChanges="screenSize|smallestScreenSize|orientation|keyboardHidden|uiMode|density"
+            android:windowSoftInputMode="adjustResize"/>
+        <service android:name="org.harbor.testnet.Testnet4Schedule" android:exported="false"
+            android:process=":testnet4_sync" android:permission="android.permission.BIND_JOB_SERVICE"/>
+        <service android:name="org.harbor.testnet.Testnet4Sync" android:exported="false"
+            android:process=":testnet4_sync" android:foregroundServiceType="dataSync"
+            android:stopWithTask="false"/>
+        <activity android:name="org.harbor.testnet.RegtestActivity"
+            android:process=":regtest" android:exported="false" android:launchMode="singleTop"
+            android:configChanges="screenSize|smallestScreenSize|orientation|keyboardHidden|uiMode|density"
+            android:windowSoftInputMode="adjustResize"/>
+        <service android:name="org.harbor.testnet.RegtestSchedule" android:exported="false"
+            android:process=":regtest_sync" android:permission="android.permission.BIND_JOB_SERVICE"/>
+        <service android:name="org.harbor.testnet.RegtestSync" android:exported="false"
+            android:process=":regtest_sync" android:foregroundServiceType="dataSync"
+            android:stopWithTask="false"/>
+        <activity android:name="org.harbor.testnet.SignetActivity"
+            android:process=":signet" android:exported="false" android:launchMode="singleTop"
+            android:configChanges="screenSize|smallestScreenSize|orientation|keyboardHidden|uiMode|density"
+            android:windowSoftInputMode="adjustResize"/>
+        <service android:name="org.harbor.testnet.SignetSchedule" android:exported="false"
+            android:process=":signet_sync" android:permission="android.permission.BIND_JOB_SERVICE"/>
+        <service android:name="org.harbor.testnet.SignetSync" android:exported="false"
+            android:process=":signet_sync" android:foregroundServiceType="dataSync"
+            android:stopWithTask="false"/>
+        <activity android:name="org.harbor.testnet.MainnetActivity"
+            android:process=":mainnet" android:exported="false" android:launchMode="singleTop"
+            android:configChanges="screenSize|smallestScreenSize|orientation|keyboardHidden|uiMode|density"
+            android:windowSoftInputMode="adjustResize"/>
+        <service android:name="org.harbor.testnet.MainnetSchedule" android:exported="false"
+            android:process=":mainnet_sync" android:permission="android.permission.BIND_JOB_SERVICE"/>
+        <service android:name="org.harbor.testnet.MainnetSync" android:exported="false"
+            android:process=":mainnet_sync" android:foregroundServiceType="dataSync"
+            android:stopWithTask="false"/>

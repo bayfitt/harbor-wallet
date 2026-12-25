@@ -1,0 +1,30 @@
+[package]
+name = "airgap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+testnet4 = ["harbor-net/testnet4"]
+regtest = ["harbor-net/regtest"]
+signet = ["harbor-net/signet"]
+mainnet = ["harbor-net/mainnet"]
+
+[dependencies]
+harbor-net = { path = "../harbor-net", default-features = false }
+base64 = "0.22"
+bs58 = { version = "0.5.1", features = ["check"] }
+multisig = { path = "../multisig" }
+minicbor = { version = "=2.3.1", features = ["std"] }
+hex = "0.4"
+qr-codec = {path="../qr-codec"}
+rqrr = {version="=0.11.0", default-features=false}
+wallet-keys = {path="../wallet-keys"}
+wallet-policy = {path="../wallet-policy"}
+thiserror="2"
+sha2="0.11"
+zeroize="1.8"
+
+[dev-dependencies]
+qrcode = {version="0.14.1",default-features=false}

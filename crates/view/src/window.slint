@@ -1,0 +1,256 @@
+import "../assets/Lato-Regular.ttf";
+import "../assets/Lato-Bold.ttf";
+import "../assets/Lato-Heavy.ttf";
+
+component Glyph inherits Image {
+    in property <int> symbol;
+    width: 26px; height: 26px; image-fit: contain;
+    source: symbol == 0 ? @image-url("../assets/fruit/home.png") :
+        symbol == 1 ? @image-url("../assets/fruit/receive.png") :
+        symbol == 2 ? @image-url("../assets/fruit/send.png") :
+        symbol == 3 ? @image-url("../assets/fruit/coins.png") :
+        symbol == 4 ? @image-url("../assets/fruit/settings.png") :
+        symbol == 5 ? @image-url("../assets/fruit/back.png") :
+        symbol == 6 ? @image-url("../assets/fruit/right.png") :
+        symbol == 7 ? @image-url("../assets/fruit/shield.png") :
+        symbol == 8 ? @image-url("../assets/fruit/key.png") :
+        symbol == 9 ? @image-url("../assets/fruit/restore.png") :
+        symbol == 10 ? @image-url("../assets/fruit/radio.png") :
+        symbol == 11 ? @image-url("../assets/fruit/scan.png") :
+        symbol == 12 ? @image-url("../assets/fruit/lock.png") :
+        symbol == 13 ? @image-url("../assets/fruit/copy.png") :
+        symbol == 14 ? @image-url("../assets/fruit/info.png") :
+        symbol == 15 ? @image-url("../assets/fruit/alert.png") :
+        symbol == 16 ? @image-url("../assets/fruit/check.png") :
+        symbol == 17 ? @image-url("../assets/fruit/block.png") :
+        symbol == 18 ? @image-url("../assets/fruit/card.png") :
+        symbol == 19 ? @image-url("../assets/fruit/folder.png") :
+        symbol == 20 ? @image-url("../assets/fruit/plus.png") :
+        symbol == 21 ? @image-url("../assets/fruit/eye.png") :
+        symbol == 22 ? @image-url("../assets/fruit/external.png") :
+        symbol == 23 ? @image-url("../assets/fruit/people.png") :
+        symbol == 24 ? @image-url("../assets/fruit/mark.png") :
+        symbol == 25 ? @image-url("../assets/fruit/save.png") :
+        symbol == 26 ? @image-url("../assets/fruit/search.png") :
+        symbol == 27 ? @image-url("../assets/fruit/folderplus.png") : @image-url("../assets/fruit/info.png");
+}
+
+export struct Item {
+    action: int, glyph: int, label: string, note: string, tail: string, state: int
+}
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> quiet;
+    in property <bool> danger;
+    in property <int> glyph: -1;
+    callback chosen;
+    height: glyph >= 0 ? 112px : 54px; border-radius: 15px;
+    border-width: 1px; border-color: quiet ? #2D3035 : (danger ? #FF745E : #46D9A3);
+    background: quiet ? (tap.pressed ? #22262B : #111317) :
+        (danger ? (tap.pressed ? #8B1D12 : #B52313) : (tap.pressed ? #134F40 : #0A372D));
+    if root.glyph >= 0: Glyph {
+        x: (parent.width - self.width) / 2; y: 8px;
+        width: 64px; height: 64px; symbol: root.glyph;
+    }
+    Text {
+        x: 8px; width: parent.width - 16px; y: root.glyph >= 0 ? 73px : 0px; height: parent.height - self.y;
+        text: root.label; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+        font-size: 16px; font-weight: 800; color: root.quiet ? #DEE3EE : #F5FFFC;
+    }
+    tap := TouchArea { clicked => { root.chosen(); } }
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.chosen(); }
+}
+component Row inherits Rectangle {
+    in property <Item> entry;
+    callback chosen;
+    height: max(86px, max(label.preferred-height + detail.preferred-height + (entry.note == "" ? 26px : 30px), trailing.preferred-height + 24px));
+    background: target.pressed && entry.action != 0 ? #192923 : #0B0B0D;
+    border-radius: 16px;
+    border-width: 1px; border-color: #212126;
+    tile := Rectangle {
+        x: 12px; y: (parent.height - self.height)/2; width: 58px; height: 58px;
+        background: transparent;
+        Glyph {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            symbol: root.entry.glyph; width: target.pressed ? 51px : 56px; height: self.width;
+        }
+    }
+    label := Text {
+        x: 78px; y: (parent.height - self.preferred-height - (root.entry.note == "" ? 0px : detail.preferred-height + 4px))/2;
+        width: parent.width - self.x - trailing.width - (arrow.visible ? 38px : 20px);
+        text: root.entry.label; color: #F7F7FA; font-weight: 800; font-size: 15px; wrap: char-wrap;
+    }
+    detail := Text {
+        x: label.x; y: label.y+label.preferred-height + 4px; width: label.width;
+        text: root.entry.note; color: #B2B7C3; font-size: 13px; wrap: word-wrap;
+    }
+    trailing := Text {
+        text: root.entry.tail;
+        width: min(parent.width * 0.40,self.preferred-width); x: parent.width - self.width - (arrow.visible ? 32px : 16px);
+        y: (parent.height - self.preferred-height)/2;
+        horizontal-alignment: right; wrap: word-wrap;
+        color: root.entry.state == 1 ? #70F3B4 : root.entry.state == 3 ? #FF907C : #E1E4ED;
+        font-weight: 800; font-size: 14px;
+    }
+    arrow := Glyph {
+        visible: root.entry.action != 0; x: parent.width - 28px; y: (parent.height - self.height)/2; width: 12px; height: 12px; symbol: 6; opacity: 0.85;
+    }
+    target := TouchArea {
+        enabled: root.entry.action != 0;
+        clicked => { root.chosen(); }
+    }
+    accessible-role: button; accessible-label: entry.label + " " + entry.note + " " + entry.tail;
+    accessible-action-default => { if (root.entry.action != 0) { root.chosen(); } }
+}
+
+component MainMenu inherits Rectangle {
+    in property <int> selected;
+    callback pick(int);
+    background:#000000;
+    Rectangle { height: 1px; y: 0; background: #1D1E24; }
+    HorizontalLayout {
+        padding-left: 5px; padding-right: 5px;
+        for tab[index] in ["Wallet","Receive","Send","Coins","Settings"]: Rectangle {
+            horizontal-stretch: 1; min-width: 0;
+            private property <bool> active: index == root.selected;
+            Rectangle {
+                x: (parent.width - self.width) / 2; y: 4px;
+                height: 67px; width: min(70px,parent.width - 4px); border-radius: 18px;
+                background: parent.active || click.pressed ? #172622 : transparent;
+            }
+            Glyph {
+                x: (parent.width - self.width) / 2; y: 6px + (62px - self.height) / 2;
+                width: min(60px,parent.width - 8px); height: self.width; symbol: index;
+            }
+            Text {
+                y: 75px; width: parent.width; text: tab; horizontal-alignment: center;
+                color: parent.active ? #86FFD5 : #B8C0CC; font-size: 12px; font-weight: parent.active ? 800 : 500;
+            }
+            click := TouchArea { clicked => {root.pick(index);} }
+            accessible-role: button; accessible-label: tab; accessible-action-default => { root.pick(index); }
+        }
+    }
+}
+
+export component WalletWindow inherits Window {
+    background: #000000;
+    default-font-family: "Lato";
+    default-font-size: 15px;
+    in property <string> network-badge;
+    in property <bool> mainnet;
+    in property <int> mode;
+    in property <int> selected: -1;
+    in property <bool> back;
+    in property <string> heading;
+    in property <string> intro;
+    in property <string> message;
+    in property <string> banner;
+    in property <string> value;
+    in property <int> value-length;
+    in property <string> caption;
+    in property <string> section;
+    in property <string> primary;
+    in property <string> secondary;
+    in property <int> primary-glyph: -1;
+    in property <int> secondary-glyph: -1;
+    in property <image> code;
+    in property <[Item]> items;
+    in property <bool> locked;
+    in property <bool> busy;
+    callback activate(int);
+    public function top() { scroller.content-y = 0px; }
+    private property <length> margin: root.width < 351px ? 15px : 21px;
+    private property <length> inner: min(580px,root.width - root.margin*2);
+    header := Rectangle {
+        width: root.inner; height: 74px; y: 0;
+        if root.back: Rectangle {
+            x: 0; height: 48px; width: 48px; border-radius: 14px;
+            background: back-button.pressed ? #22242C : #0F1014;
+            Glyph { width: 38px; height: self.width; symbol: 5; }
+            back-button := TouchArea { clicked => { root.activate(1); } }
+        }
+        if !root.back: Image { x: 0; width: 52px; height: 52px; source: @image-url("../assets/fruit/mark.png"); }
+        Text { x: 58px; text: root.inner < 327px && root.mainnet && !root.locked ? "" : "Harbor"; color: #FFFFFF; font-size: 23px; font-weight: 900; letter-spacing: -0.7px; }
+        Rectangle {
+            x: parent.width - self.width - (root.locked ? 0px : 50px); width: root.mainnet ? 143px : 91px; height: 28px; border-radius: 14px; background: root.mainnet ? #521018 : #2B1C04;
+            Rectangle { x:10px; width: 7px; height: 7px; border-radius: 4px; background: root.mainnet ? #FF6A70 : #FFB536; }
+            Text { x: 24px; text: root.network-badge; color: root.mainnet ? #FFD1CF : #FFD37C; font-size: 11px; font-weight: 800; letter-spacing: 0.45px; }
+        }
+        if !root.locked: Rectangle {
+            x: parent.width - 46px; width: 46px; height: 48px;
+            Glyph { symbol: 12; width: closing.pressed ? 32px : 38px; height: self.width; }
+            closing := TouchArea { clicked => { root.activate(2); } }
+        }
+    }
+    scroller := Flickable {
+        x: 0; y: header.height; width: root.width; height: root.height - self.y - bar.height;
+        content-width: self.width;
+        content-height: max(self.height, body.preferred-height + 20px);
+        body := VerticalLayout {
+            x: (scroller.width - root.inner)/2; y: 4px;
+            width: root.inner; height: self.preferred-height; spacing: 11px;
+            if root.mode == 1: Rectangle {
+                height: min(245px,root.inner * 0.56); border-radius: 23px; clip: true;
+                Image { source: @image-url("../assets/harbor.svg"); width: parent.width; height: parent.height; image-fit: cover; }
+            }
+            if root.heading != "": Text {
+                text: root.heading; font-weight: 900; font-size: root.mode == 1 ? 31px : 27px;
+                letter-spacing: -0.6px; color: #FFFFFF; wrap: word-wrap;
+            }
+            if root.intro != "": Text {
+                text: root.intro; font-size: 16px; color: #C4C9D3; wrap: word-wrap;
+            }
+            if root.mode == 2: Rectangle {
+                height: 169px; border-radius: 22px; clip: true; background: #051B1A;
+                Image { source: @image-url("../assets/swell.svg"); width: parent.width; height: parent.height; image-fit: cover; }
+                Text { x: 20px; y: 22px; text:"Available balance"; font-size: 15px; color: #CEEADE; font-weight: 600; }
+                Text { x: 19px; y: 51px; text:root.value; width: parent.width - 36px;
+                    color:#FFFFFF; font-weight: 900; font-size: root.value-length > 14 ? 23px : root.value-length > 10 ? 30px : 38px;
+                    letter-spacing: -0.65px; }
+                Rectangle { x:20px; y: 110px; width:parent.width * 0.52; height: 1px; background: #3A6660; }
+                Glyph { x:20px; y:127px; width:17px; height:17px; symbol:17; }
+                Text { x:44px; y:126px; width:parent.width - 68px; text:root.caption; color:#E1F9EB; font-weight: 600; font-size: 14px; overflow: elide; }
+            }
+            if root.mode == 3: Rectangle {
+                height: min(297px,root.inner*0.82); border-radius: 21px; border-width: 1px; border-color:#DEE7E0; background:#FFFFFF;
+                Image { source: root.code; width: parent.height - 12px; height: parent.height - 12px; image-fit: contain; image-rendering: pixelated; }
+            }
+            if root.mode != 2 && root.value != "": Rectangle {
+                height: readout.preferred-height + 29px; background: root.mode == 5 ? #37150F : #0F1617; border-radius: 16px;
+                readout := Text { x:14px; width:parent.width - 28px; text:root.value; font-weight: 700; font-size: root.mode == 4 ? 18px : 16px;
+                    wrap: char-wrap; color: root.mode == 5 ? #FFB5A4 : #D8FFF0; horizontal-alignment: root.mode == 3 ? center : left; }
+            }
+            if root.mode != 2 && root.caption != "": Text { text: root.caption; font-size: 14px; color: #BFC4CC; wrap: word-wrap; }
+            if root.banner != "": Rectangle {
+                height: max(64px, warning.preferred-height+24px); border-radius: 15px;
+                background: root.mode == 5 ? #381510 : #2D1C08;
+                Glyph { x: 12px; width: 32px; height: self.width; symbol: 15; }
+                warning := Text { x:55px; width:parent.width - 68px; text: root.banner; font-size:14px; color: root.mode == 5 ? #FFB4A8 : #FFCB7B; wrap: word-wrap; }
+            }
+            if root.message != "": Text { text: root.message; font-size: 15px; font-weight: 700; color:#75FBC2; wrap: word-wrap; }
+            if root.mode == 2: HorizontalLayout {
+                spacing: 11px; height: 112px;
+                ActionButton { label: "Receive"; glyph: 1; chosen => { root.activate(11); } }
+                ActionButton { label: "Send"; glyph: 2; quiet: true; chosen => { root.activate(12); } }
+            }
+            if root.section != "": Text { text: root.section; color:#F1F3FC; font-weight:800; font-size: 17px; wrap: word-wrap; }
+            for entry in root.items: Row { entry: entry; chosen => { root.activate(entry.action); } }
+            if root.primary != "": ActionButton { label: root.primary; glyph: root.primary-glyph; danger: root.mode == 5; chosen => { root.activate(3); } }
+            if root.secondary != "": ActionButton { label: root.secondary; glyph: root.secondary-glyph; quiet: true; chosen => { root.activate(4); } }
+            Rectangle { height: 4px; }
+        }
+    }
+    bar := Rectangle {
+        y: parent.height - self.height; height: root.selected < 0 ? 0px : 102px;
+        if root.selected >= 0: MainMenu { selected: root.selected; pick(i) => { root.activate(10+i); } }
+    }
+    if root.busy: Rectangle {
+        background: #D6000000;
+        Rectangle { width: root.inner; height: 92px; border-radius: 22px; background: #101114;
+            Text { text: "Working securely…"; font-size: 17px; font-weight: 700; color:#F6F7FA; }
+        }
+        TouchArea { }
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "harbor-tunnel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic single-peer WireGuard and TCP tunnel core"
+
+[features]
+default = []
+testnet4 = ["harbor-net/testnet4"]
+signet = ["harbor-net/signet"]
+regtest = ["harbor-net/regtest"]
+mainnet = ["harbor-net/mainnet"]
+
+[dependencies]
+peer-wire = { path = "../../ports/headscale_mini/peer-wire" }
+getrandom = "0.4"
+harbor-net = { path = "../harbor-net", default-features = false }
+smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
+thiserror = "2"
+wirefeather = { version = "=0.3.0", default-features = true }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = "1"
+
+[dev-dependencies]

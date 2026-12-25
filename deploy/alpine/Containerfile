@@ -1,0 +1,20 @@
+FROM docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+
+RUN addgroup -S -g 10001 harbor \
+    && adduser -S -D -H -u 10001 -G harbor harbor \
+    && install -d -o harbor -g harbor -m 0700 /var/lib/harbor-companion
+
+COPY --chown=10001:10001 bin/companion /usr/local/bin/companion
+COPY --chown=10001:10001 bin/harbor-onion /usr/local/bin/harbor-onion
+COPY --chown=10001:10001 bin/harbor-publish /usr/local/bin/harbor-publish
+COPY --chown=10001:10001 network /usr/local/share/harbor/network
+COPY --chown=10001:10001 share/LICENSE /usr/local/share/licenses/harbor/LICENSE
+COPY --chown=10001:10001 entrypoint.sh /usr/local/bin/harbor-entrypoint
+
+ENV COMPANION_LISTEN=127.0.0.1:8787 \
+    COMPANION_ADMIN_LISTEN=127.0.0.1:8788
+VOLUME ["/var/lib/harbor-companion"]
+USER 10001:10001
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5m --retries=3 \
+    CMD wget -q -T 4 -O /dev/null http://127.0.0.1:8787/health || exit 1
+ENTRYPOINT ["/usr/local/bin/harbor-entrypoint"]

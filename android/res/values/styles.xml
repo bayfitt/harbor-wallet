@@ -1,0 +1,22 @@
+<resources>
+    <color name="amoled">#000000</color>
+    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">@color/amoled</item>
+        <item name="android:colorBackground">@color/amoled</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:navigationBarColor">@color/amoled</item>
+        <item name="android:statusBarColor">@color/amoled</item>
+        <item name="android:colorAccent">#68F4C3</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:alertDialogTheme">@style/SecurePrompt</item>
+    </style>
+    <style name="SecurePrompt" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/prompt</item>
+        <item name="android:colorBackground">@color/amoled</item>
+        <item name="android:textColorPrimary">#F7F8FA</item>
+        <item name="android:textColorSecondary">#C2C8D0</item>
+        <item name="android:colorAccent">#68F4C3</item>
+    </style>
+</resources>

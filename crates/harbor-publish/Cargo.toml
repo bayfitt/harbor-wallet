@@ -1,0 +1,25 @@
+[package]
+name = "harbor-publish"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "harbor-publish"
+path = "src/main.rs"
+
+[features]
+default = []
+testnet4 = ["chain/testnet4", "proof-node/testnet4"]
+signet = ["chain/signet", "proof-node/signet"]
+regtest = ["chain/regtest", "proof-node/regtest"]
+mainnet = ["chain/mainnet", "proof-node/mainnet"]
+
+[dependencies]
+chain = { path = "../chain", default-features = false }
+proof-node = { path = "../proof-node", default-features = false }
+thiserror = "2"
+
+[dev-dependencies]
+hex = "0.4"
+tempfile = "3"

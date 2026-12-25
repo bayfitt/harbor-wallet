@@ -1,0 +1,15 @@
+[package]
+name = "harbor-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+testnet4 = []
+regtest = []
+signet = []
+mainnet = []
+
+[dev-dependencies]
+sha2 = "0.11"

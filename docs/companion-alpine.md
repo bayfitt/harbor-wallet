@@ -28,13 +28,15 @@ SHA-256/size for every binary. It creates a private source snapshot, verifies
 the snapshot digest against the checkout, compiles from that snapshot, and
 checks that it stayed unchanged through the build. The temporary copy is
 removed when the build exits; the report keeps the source identity and binary
-hashes. Package that output and optionally create a private OCI archive with
-Podman:
+hashes. Package that output and optionally create a private Docker-compatible
+archive with Podman. The package contains Harbor's MIT license, the generated
+third-party report, and Slint's royalty-free terms. This format retains the Containerfile healthcheck,
+including the selected `COMPANION_LISTEN` port:
 
 ```sh
 scripts/package-companion-alpine.sh testnet4 ARTIFACT_DIRECTORY \
   .local/companion-alpine-testnet4/package \
-  --oci-archive dist/companion/testnet4/harbor-companion-testnet4.oci.tar
+  --docker-archive dist/companion/testnet4/harbor-companion-testnet4.tar
 ```
 
 For Signet, Regtest, or Mainnet, repeat the build with exactly one
@@ -52,7 +54,7 @@ reverse proxy or operator command reach the API. Choose unused loopback
 ports and keep the admin listener local. Load the archive with Podman.
 
 ```sh
-podman load --input dist/companion/testnet4/harbor-companion-testnet4.oci.tar
+podman load --input dist/companion/testnet4/harbor-companion-testnet4.tar
 ```
 
 Set a new path for the runtime volume.

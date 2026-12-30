@@ -421,7 +421,12 @@ impl Network {
     }
 
     pub fn relay_acknowledgement(self) -> String {
-        format!("BROADCAST PRE-SIGNED CANCELLATIONS ON {}", self.badge())
+        match self {
+            Self::Mainnet => {
+                "MAINNET AUTO-CANCEL DISABLED UNTIL VALIDATING NODE MEMPOOL CHECK".into()
+            }
+            _ => format!("BROADCAST PRE-SIGNED CANCELLATIONS ON {}", self.badge()),
+        }
     }
 
     pub const fn is_active(self) -> bool {
@@ -2227,7 +2232,10 @@ fn random_bytes_vec(size: usize) -> Result<Vec<u8>> {
 
 pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    let temp = path.with_extension("tmp");
+    // A fixed `<name>.tmp` can survive a crash and permanently prevent the
+    // next process from creating this private file. Use an unpredictable,
+    // create-new path and remove it on ordinary errors instead.
+    let temp = path.with_extension(format!("tmp.{}", random_hex(8)?));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -2235,13 +2243,46 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    let mut cleanup = TempFileCleanup::new(temp.clone());
     let mut file = options.open(&temp)?;
+    cleanup.armed = true;
     file.write_all(bytes)?;
     file.sync_all()?;
+    drop(file);
     fs::rename(&temp, path)?;
+    cleanup.armed = false;
     restrict_file(path)?;
+    // Remove the deterministic temporary name used by older releases. The
+    // writer lock makes this safe for a store being opened by the new version.
+    let legacy_temp = path.with_extension("tmp");
+    if legacy_temp != temp {
+        match fs::remove_file(legacy_temp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
     sync_parent(path)?;
     Ok(())
+}
+
+struct TempFileCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: false }
+    }
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -2379,6 +2420,23 @@ mod tests {
             random_hex(8).unwrap()
         ))
     }
+
+    #[test]
+    fn private_file_write_recovers_from_legacy_stale_temp() {
+        let root = data_dir();
+        fs::create_dir(&root).unwrap();
+        restrict_directory(&root).unwrap();
+        let path = root.join("broker.key");
+        let legacy_temp = path.with_extension("tmp");
+        fs::write(&legacy_temp, b"interrupted private write").unwrap();
+
+        write_private_file(&path, b"new private key").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"new private key");
+        assert!(!legacy_temp.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn vault(server_pubkey_hex: String, kind: SpendKind) -> VaultConfig {
         let raw = raw_tx(9_000, if kind == SpendKind::Spend { 0x51 } else { 0x52 });
         let raw_tx_hex = hex::encode(raw);

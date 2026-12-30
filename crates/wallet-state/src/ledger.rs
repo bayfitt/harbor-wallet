@@ -542,6 +542,12 @@ impl Book {
         matches!(&coin.source, CoinSource::AccountPath { path } if path.branch <= 1)
             && self.selectable(coin, None)
     }
+    /// A fee replacement may reuse coins reserved by its exact predecessor.
+    /// Reservations owned by any other transaction remain unavailable.
+    pub fn eligible_for_replacement(&self, coin: &Coin, original_txid: &str) -> bool {
+        matches!(&coin.source, CoinSource::AccountPath { path } if path.branch <= 1)
+            && self.selectable(coin, Some(original_txid))
+    }
     pub fn eligible_shared(&self, coin: &Coin, txid: Option<&str>) -> bool {
         self.shared.is_some()
             && matches!(&coin.source, CoinSource::AccountPath { path } if matches!(path.branch, 2 | 3))
@@ -1305,17 +1311,29 @@ mod reorg_tests {
     fn encrypted_session_accept_reopens_reorged_ledger() {
         const PASSWORD: &str = "reorg wallet test password";
         let tmp = tempfile::tempdir().unwrap();
-        let mut session = crate::Session::create(
-            tmp.path(),
-            crate::Creation::Software {
-                words: WORDS,
-                passphrase: "",
-            },
-            PASSWORD,
-        )
-        .unwrap();
         let signer = wallet_keys::restore_mnemonic(WORDS, "").unwrap();
         let account = signer.account();
+        let mut session = if crate::EXTERNAL_MAINNET_SIGNER_ONLY {
+            let descriptor = account.descriptor(0).unwrap();
+            crate::Session::create(
+                tmp.path(),
+                crate::Creation::Watch {
+                    descriptor_or_tpub: &descriptor,
+                },
+                PASSWORD,
+            )
+            .unwrap()
+        } else {
+            crate::Session::create(
+                tmp.path(),
+                crate::Creation::Software {
+                    words: WORDS,
+                    passphrase: "",
+                },
+                PASSWORD,
+            )
+            .unwrap()
+        };
         let old_tip = anchor(110, 0x10);
 
         let initial_watch = session.watch().unwrap();

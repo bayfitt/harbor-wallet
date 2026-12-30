@@ -334,10 +334,7 @@ async fn real_udp_and_derp_sockets_deliver_a_large_enrolled_read() {
         .collect::<Vec<_>>();
     publish(&dir.join("headers.bin"), &data);
     register(&srv.files, &a, &key);
-    let tmp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let addr = tmp_listener.local_addr().unwrap();
-    drop(tmp_listener);
-    srv.local(Ipv4Addr::LOCALHOST, addr.port()).await.unwrap();
+    let addr = srv.local(Ipv4Addr::LOCALHOST, 0).await.unwrap();
     for (mode, expected) in [
         (Mode::Automatic, "WireGuard"),
         (Mode::Relay, "WireGuard via DERP"),
@@ -379,13 +376,7 @@ fn reads_reuse_the_same_wireguard_connection_until_the_server_revokes_them() {
     register(&srv.files, &a, &key);
     publish(&dir.join("00005000.block"), &[4; 550]);
     let issued = lease(&a, &key, &[Asset::Block(5000)], lan::seconds().unwrap());
-    let addr = rt.block_on(async {
-        let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = reserved.local_addr().unwrap();
-        drop(reserved);
-        srv.local(Ipv4Addr::LOCALHOST, addr.port()).await.unwrap();
-        addr
-    });
+    let addr = rt.block_on(srv.local(Ipv4Addr::LOCALHOST, 0)).unwrap();
     let g = gate(Link::Wifi);
     let mut d = Reader::local_at(&a, Mode::Automatic, &g, addr)
         .unwrap()

@@ -349,14 +349,24 @@ sequence, fee, and fee rate. It is a narrow known-script verifier, not a
 general Bitcoin Script interpreter or a proof of mempool acceptance. Missing,
 confirmed, mismatched, or unverifiable data results in no broadcast.
 
+**Mainnet safety gate:** Electrum height-zero history and transaction bytes are
+remote claims. Distinct URLs do not establish independent operators, and a
+false claim can trigger an immediate relay to the configured cold destination.
+The pinned template limits the destination, but this can still move funds
+prematurely, incur fees, or disrupt the intended spend. Harbor now rejects
+Mainnet auto-cancel authorization in code. The status phrase printed by
+`relay-ack` is diagnostic and cannot authorize a broadcast. Re-enable Mainnet
+auto-cancel only after a
+consensus-validating node confirms the conflicting transaction in its mempool
+and that result is checked at the shared relay boundary.
+
 Immediately before relay, a tenant-scoped deterministic action ID is durably
 claimed. Repeated and restarted processing does not retry a claimed action,
 including when a prior relay's response was ambiguous. The receipt reports
 acceptance by the selected Electrum endpoint only; it never claims confirmation.
-This mode can broadcast on the active profile when explicitly enabled. The
-Mainnet acknowledgement is exactly
-`BROADCAST PRE-SIGNED CANCELLATIONS ON MAINNET`. Tests use local mock
-streams and never contact a live endpoint or move funds.
+This mode can broadcast on Testnet4, Regtest and Signet when explicitly enabled.
+The Mainnet profile rejects the authorization before the relay path can run.
+Tests use local mock streams and never contact a live endpoint or move funds.
 
 Each tenant resides below `tenants/<tenant_id>/` with separate `state.json`,
 `server.key`, and compatibility API token. The service refuses non-loopback

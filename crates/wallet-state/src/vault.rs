@@ -26,6 +26,7 @@ const MAX_WALLET: usize = 32 * 1024 * 1024;
 const MAX_WRAPPED: usize = 32 * 1024;
 const WALLET_FILE: &str = "harbor.wallet";
 const MAX_FEE: u64 = 100_000;
+const RBF_INCREMENTAL_RELAY_FEE_SAT_PER_KVB: u64 = 1_000;
 const PASSWORD_GRANT_HEADER_LEN: usize = 38;
 
 fn is_password_grant(grant: &[u8]) -> bool {
@@ -124,10 +125,24 @@ fn expected_bip352_scan_range(
 
 #[derive(Clone, Copy)]
 pub enum Creation<'a> {
-    Software { words: &'a str, passphrase: &'a str },
-    Electrum { words: &'a str, passphrase: &'a str },
-    Watch { descriptor_or_tpub: &'a str },
+    Software {
+        words: &'a str,
+        passphrase: &'a str,
+    },
+    SoftwareAt {
+        words: &'a str,
+        passphrase: &'a str,
+        account_index: u32,
+    },
+    Electrum {
+        words: &'a str,
+        passphrase: &'a str,
+    },
+    Watch {
+        descriptor_or_tpub: &'a str,
+    },
 }
+
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct Secret {
     metadata: [u8; 32],
@@ -138,6 +153,8 @@ struct Secret {
     passphrase: String,
     #[serde(default)]
     electrum: bool,
+    #[serde(default)]
+    account_index: u32,
 }
 impl Secret {
     fn decrypt(wrapped: &[u8], password: &str) -> Result<Self> {
@@ -157,10 +174,8 @@ impl Secret {
                 &self.passphrase,
             )?);
         }
-        Ok(wallet_keys::restore_mnemonic(
-            &self.words,
-            &self.passphrase,
-        )?)
+        let signer = wallet_keys::restore_mnemonic(&self.words, &self.passphrase)?;
+        Ok(signer.account_at(self.account_index)?)
     }
 }
 
@@ -240,9 +255,17 @@ impl Session {
             words: String::new(),
             passphrase: String::new(),
             electrum: matches!(kind, Creation::Electrum { .. }),
+            account_index: match kind {
+                Creation::SoftwareAt { account_index, .. } => account_index,
+                _ => 0,
+            },
         };
         let account = match kind {
-            Creation::Software { words, passphrase } | Creation::Electrum { words, passphrase } => {
+            Creation::Software { words, passphrase }
+            | Creation::SoftwareAt {
+                words, passphrase, ..
+            }
+            | Creation::Electrum { words, passphrase } => {
                 if words.len() > 1024 || passphrase.len() > 512 {
                     return Err(Error::Size);
                 }
@@ -381,6 +404,7 @@ impl Session {
                         inbox: bytes[68..100].try_into().unwrap(),
                         tower_key: None,
                         electrum: false,
+                        account_index: 0,
                         words: String::new(),
                         passphrase: String::new(),
                     },
@@ -478,6 +502,37 @@ impl Session {
             return Err(Error::Mismatch);
         }
         Ok(signer)
+    }
+
+    /// Signs an already reviewed BIP322 simple message for an owned account path.
+    ///
+    /// The exact address and message must have been bound into `approval` by the UI. The seed is
+    /// decrypted only here, after password validation, and never leaves this wallet-state layer.
+    pub fn sign_bip322_message(
+        &self,
+        address: &str,
+        branch: u32,
+        index: u32,
+        message: &[u8],
+        approval: &wallet_keys::MessageApproval,
+        password: &str,
+    ) -> Result<String> {
+        if crate::EXTERNAL_MAINNET_SIGNER_ONLY {
+            return Err(Error::ExternalSignerRequired);
+        }
+        if !self.book.local {
+            return Err(Error::WatchOnly);
+        }
+        if self.account.address(branch, index)? != address {
+            return Err(Error::Mismatch);
+        }
+        let signer = self.private_signer(password)?;
+        if signer.address(branch, index)? != address {
+            return Err(Error::Mismatch);
+        }
+        Ok(wallet_keys::sign_bip322_simple(
+            &signer, branch, index, message, approval,
+        )?)
     }
 
     pub fn book(&self) -> &Book {
@@ -730,7 +785,109 @@ impl Session {
         Ok(Sha256::digest(psbt.serialize()?).into())
     }
     pub fn validate_spend(&self, psbt: &Psbt, now: u64) -> Result<()> {
-        if !self.book.current(now) {
+        self.validate_spend_with_reservation(psbt, now, None)
+    }
+    /// Validate a fee replacement against its exact predecessor PSBT while
+    /// allowing inputs reserved by that transaction. Ordered input details,
+    /// sequences, and account derivations must match. Non-change outputs and
+    /// the verified change position are preserved, and the fee increase must
+    /// meet the configured 1 sat/vB incremental relay floor. Every coin is
+    /// checked against the current ledger.
+    pub fn validate_replacement_spend(&self, psbt: &Psbt, original: &Psbt, now: u64) -> Result<()> {
+        let original_txid = original.transaction_id();
+        if original.psbt_version() != 0
+            || psbt.psbt_version() != 0
+            || original_txid == psbt.transaction_id()
+        {
+            return Err(Error::Mismatch);
+        }
+        let original_details = original.transaction_details()?;
+        let replacement_details = psbt.transaction_details()?;
+        if !original_details
+            .inputs
+            .iter()
+            .any(|input| input.sequence < u32::MAX - 1)
+            || original_details.inputs != replacement_details.inputs
+            || original.input_utxos_for_account(&self.account)?
+                != psbt.input_utxos_for_account(&self.account)?
+        {
+            return Err(Error::Mismatch);
+        }
+
+        let original_review = wallet_keys::review_psbt_with_account(original, &self.account)?;
+        let replacement_review = wallet_keys::review_psbt_with_account(psbt, &self.account)?;
+        let verified_change_index = |review: &wallet_keys::PsbtReview| {
+            if !review.warnings.is_empty() {
+                return None;
+            }
+            let mut change_index = None;
+            for (index, output) in review.outputs.iter().enumerate() {
+                if output.change_candidate
+                    && (!output.change_verified || change_index.replace(index).is_some())
+                {
+                    return None;
+                }
+            }
+            change_index
+        };
+        let change_index = match (
+            verified_change_index(&original_review),
+            verified_change_index(&replacement_review),
+        ) {
+            (Some(original_index), Some(replacement_index))
+                if original_index == replacement_index =>
+            {
+                original_index
+            }
+            _ => return Err(Error::Mismatch),
+        };
+        if original_details.outputs.len() != replacement_details.outputs.len()
+            || original_review.outputs.len() != replacement_review.outputs.len()
+        {
+            return Err(Error::Mismatch);
+        }
+        for (index, (original_output, replacement_output)) in original_details
+            .outputs
+            .iter()
+            .zip(&replacement_details.outputs)
+            .enumerate()
+        {
+            if original_output.index != index
+                || replacement_output.index != index
+                || original_output.script_pubkey != replacement_output.script_pubkey
+            {
+                return Err(Error::Mismatch);
+            }
+            if index == change_index {
+                if replacement_output.value_sats >= original_output.value_sats {
+                    return Err(Error::Mismatch);
+                }
+            } else if original_output != replacement_output {
+                return Err(Error::Mismatch);
+            }
+        }
+        let fee_increase = replacement_review
+            .fee_sats
+            .checked_sub(original_review.fee_sats)
+            .ok_or(Error::Amount)?;
+        // The app's configured Core default is 1 sat/vB (1,000 sat/kvB).
+        let required_incremental_fee = replacement_review
+            .estimated_vbytes
+            .checked_mul(RBF_INCREMENTAL_RELAY_FEE_SAT_PER_KVB)
+            .ok_or(Error::Amount)?
+            .div_ceil(1_000);
+        if fee_increase < required_incremental_fee {
+            return Err(Error::Amount);
+        }
+        self.validate_spend_with_reservation(psbt, now, Some(&original_txid))
+    }
+    fn validate_spend_with_reservation(
+        &self,
+        psbt: &Psbt,
+        now: u64,
+        original_txid: Option<&str>,
+    ) -> Result<()> {
+        if !self.book.current(now) || now.saturating_sub(self.book.last_sync) > 300 {
             return Err(Error::Stale);
         }
         let review = wallet_keys::review_psbt_with_account(psbt, &self.account)?;
@@ -752,14 +909,22 @@ impl Session {
         {
             return Err(Error::Amount);
         }
+        let inputs = psbt.input_utxos_for_account(&self.account)?;
+        if inputs.len() != review.input_sequences.len() {
+            return Err(Error::Mismatch);
+        }
         let mut seen = std::collections::BTreeSet::new();
-        for input in psbt.input_utxos_for_account(&self.account)? {
+        for input in inputs {
             let key = format!("{}:{}", input.txid, input.vout);
             if !seen.insert(key.clone()) {
                 return Err(Error::Mismatch);
             }
             let coin = self.book.coins.get(&key).ok_or(Error::Spend)?;
-            if !self.book.eligible(coin) || coin.as_account_input().as_ref() != Some(&input) {
+            let eligible = original_txid.map_or_else(
+                || self.book.eligible(coin),
+                |txid| self.book.eligible_for_replacement(coin, txid),
+            );
+            if !eligible || coin.as_account_input().as_ref() != Some(&input) {
                 return Err(Error::Spend);
             }
         }
@@ -794,6 +959,51 @@ impl Session {
         self.reserve(&signed)?;
         Ok(signed)
     }
+    /// Atomically transfer a fully verified replacement's reservations from
+    /// its exact predecessor after the caller has reviewed the replacement.
+    pub fn reserve_replacement_spend(
+        &mut self,
+        psbt: &Psbt,
+        original: &Psbt,
+        now: u64,
+    ) -> Result<()> {
+        self.validate_replacement_spend(psbt, original, now)?;
+        if !psbt.is_finalized() {
+            return Err(Error::Mismatch);
+        }
+        wallet_keys::verify_psbt_signatures(psbt)?;
+        self.reserve_replacement(psbt, &original.transaction_id())
+    }
+    /// Sign a reviewed fee replacement and atomically transfer its input
+    /// reservations from the predecessor transaction to the replacement.
+    pub fn sign_replacement(
+        &mut self,
+        psbt: &Psbt,
+        reviewed: [u8; 32],
+        original: &Psbt,
+        password: &str,
+        now: u64,
+    ) -> Result<Psbt> {
+        if crate::EXTERNAL_MAINNET_SIGNER_ONLY {
+            return Err(Error::ExternalSignerRequired);
+        }
+        if reviewed != Self::draft_id(psbt)? {
+            return Err(Error::Consent);
+        }
+        self.validate_replacement_spend(psbt, original, now)?;
+        let secret = Secret::decrypt(&self.wrapped, password)?;
+        let wallet = secret.signer()?;
+        if wallet.account().descriptor(0)? != self.book.descriptor {
+            return Err(Error::Mismatch);
+        }
+        let review = wallet_keys::review_psbt_with_account(psbt, &self.account)?;
+        let approval = wallet_keys::approve_review(&review, true)?;
+        let mut signed = psbt.clone();
+        wallet_keys::sign_psbt(&wallet, &mut signed, &approval)?;
+        wallet_keys::verify_psbt_signatures(&signed)?;
+        self.reserve_replacement_spend(&signed, original, now)?;
+        Ok(signed)
+    }
     pub fn reserve(&mut self, psbt: &Psbt) -> Result<()> {
         let txid = psbt.transaction_id();
         let inputs = psbt.input_utxos_for_account(&self.account)?;
@@ -805,6 +1015,243 @@ impl Session {
                     return Err(Error::Spend);
                 }
                 book.reserved.insert(key, txid.clone());
+            }
+            Ok(())
+        })
+    }
+
+    /// Validate a CPFP parent and child against the current wallet ledger.
+    ///
+    /// This proves account ownership of the selected parent output and checks
+    /// that every parent input belongs to this wallet. It does not query a
+    /// mempool or prove that the parent is currently relayable. The caller
+    /// must make that limitation clear and ask the user to verify the exact
+    /// parent with their chosen server.
+    pub fn validate_cpfp_spend(
+        &self,
+        parent: (&Psbt, &str, usize),
+        child: &Psbt,
+        now: u64,
+    ) -> Result<()> {
+        let (parent, expected_parent_txid, parent_output_index) = parent;
+        if !self.book.current(now) {
+            return Err(Error::Stale);
+        }
+        let parent_txid = parent.transaction_id();
+        if parent.psbt_version() != 0
+            || expected_parent_txid != parent_txid
+            || !parent.is_finalized()
+        {
+            return Err(Error::Mismatch);
+        }
+        // Extraction verifies the final witness signatures and rejects parent
+        // PSBTs which cannot produce the exact transaction being reviewed.
+        let _ = wallet_keys::extract_signed_transaction(parent)?;
+        let parent_review = wallet_keys::review_psbt_with_account(parent, &self.account)?;
+        validate_review_policy(&parent_review)?;
+        let verified_change = parent_review
+            .outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, output)| output.change_verified.then_some(index))
+            .collect::<Vec<_>>();
+        if verified_change.as_slice() != [parent_output_index] {
+            return Err(Error::Mismatch);
+        }
+
+        let parent_details = parent.transaction_details()?;
+        let parent_output = parent_details
+            .outputs
+            .get(parent_output_index)
+            .ok_or(Error::Mismatch)?;
+        let parent_vout = u32::try_from(parent_output.index).map_err(|_| Error::Mismatch)?;
+        let parent_outpoint = format!("{parent_txid}:{}", parent_output.index);
+        let child_txid = child.transaction_id();
+        if self
+            .book
+            .reserved
+            .get(&parent_outpoint)
+            .is_some_and(|owner| owner != &child_txid)
+        {
+            return Err(Error::Spend);
+        }
+
+        let child_details = child.transaction_details()?;
+        let child_inputs = child.input_utxos_for_account(&self.account)?;
+        if child.psbt_version() != 0
+            || child_details.inputs.len() != 1
+            || child_inputs.len() != 1
+            || child_details.outputs.len() != 1
+            || child_details.inputs[0].txid != parent_txid
+            || child_details.inputs[0].vout != parent_vout
+            || child_details.inputs[0].value_sats != parent_output.value_sats
+            || child_details.inputs[0].script_pubkey != parent_output.script_pubkey
+        {
+            return Err(Error::Mismatch);
+        }
+        let child_review = wallet_keys::review_psbt_with_account(child, &self.account)?;
+        validate_review_policy(&child_review)?;
+        if child_review.outputs.len() != 1
+            || !child_review.outputs[0].change_verified
+            || child_inputs[0].txid != parent_txid
+            || child_inputs[0].vout != parent_vout
+            || child_inputs[0].value_sats != parent_output.value_sats
+        {
+            return Err(Error::Mismatch);
+        }
+
+        // If the parent output is already in the confirmed ledger, revalidate
+        // its exact amount and derivation and ensure it is still unspent. If
+        // it is absent, the PSBT proves the account derivation but only the
+        // user's chosen server can prove the transaction is currently in its
+        // mempool.
+        if let Some(coin) = self.book.coins.get(&parent_outpoint)
+            && (coin.value != parent_output.value_sats
+                || coin.spent_by.is_some()
+                || coin.as_account_input().as_ref() != Some(&child_inputs[0])
+                || !self.book.eligible_for_replacement(coin, &child_txid))
+        {
+            return Err(Error::Spend);
+        }
+        Ok(())
+    }
+
+    /// Persist a reservation for the exact parent output used by a CPFP child.
+    /// This prevents Harbor from constructing a second child for the same
+    /// outpoint. It does not check node or mempool state.
+    pub fn reserve_cpfp_spend(
+        &mut self,
+        parent: (&Psbt, &str, usize),
+        child: &Psbt,
+        now: u64,
+    ) -> Result<()> {
+        self.validate_cpfp_spend(parent, child, now)?;
+        let (parent, _, parent_output_index) = parent;
+        let parent_txid = parent.transaction_id();
+        let parent_details = parent.transaction_details()?;
+        let parent_output = parent_details
+            .outputs
+            .get(parent_output_index)
+            .ok_or(Error::Mismatch)?;
+        let outpoint = format!("{parent_txid}:{}", parent_output.index);
+        let child_txid = child.transaction_id();
+        self.edit(|book| {
+            if book
+                .reserved
+                .get(&outpoint)
+                .is_some_and(|owner| owner != &child_txid)
+            {
+                return Err(Error::Spend);
+            }
+            book.reserved.insert(outpoint, child_txid);
+            Ok(())
+        })
+    }
+
+    /// Sign a freshly reviewed CPFP child only while its exact parent output
+    /// remains reserved for that child. Parent membership is still external
+    /// information and must not be inferred from this method's success.
+    pub fn sign_cpfp_spend(
+        &mut self,
+        parent: (&Psbt, &str, usize),
+        child: &Psbt,
+        reviewed: [u8; 32],
+        password: &str,
+        now: u64,
+    ) -> Result<Psbt> {
+        if crate::EXTERNAL_MAINNET_SIGNER_ONLY {
+            return Err(Error::ExternalSignerRequired);
+        }
+        if reviewed != Self::draft_id(child)? {
+            return Err(Error::Consent);
+        }
+        self.validate_cpfp_spend(parent, child, now)?;
+        let (parent_psbt, expected_parent_txid, parent_output_index) = parent;
+        let parent_output = parent
+            .0
+            .transaction_details()?
+            .outputs
+            .get(parent_output_index)
+            .ok_or(Error::Mismatch)?
+            .clone();
+        let reservation_key = format!("{}:{}", parent_psbt.transaction_id(), parent_output.index);
+        let child_txid = child.transaction_id();
+        if self.book.reserved.get(&reservation_key) != Some(&child_txid) {
+            return Err(Error::Spend);
+        }
+        let secret = Secret::decrypt(&self.wrapped, password)?;
+        let wallet = secret.signer()?;
+        if wallet.account().descriptor(0)? != self.book.descriptor {
+            return Err(Error::Mismatch);
+        }
+        let review = wallet_keys::review_psbt_with_account(child, &self.account)?;
+        let approval = wallet_keys::approve_review(&review, true)?;
+        let mut signed = child.clone();
+        wallet_keys::sign_psbt(&wallet, &mut signed, &approval)?;
+        wallet_keys::verify_psbt_signatures(&signed)?;
+        self.reserve_cpfp_spend(
+            (parent_psbt, expected_parent_txid, parent_output_index),
+            &signed,
+            now,
+        )?;
+        Ok(signed)
+    }
+
+    /// Release only the reservation that still belongs to this exact child.
+    /// A caller should expose this through an explicit warning because the
+    /// signed child may already have left the device.
+    pub fn release_cpfp_reservation(&mut self, outpoint: &str, child_txid: &str) -> Result<()> {
+        self.edit(|book| {
+            if book.reserved.get(outpoint).map(String::as_str) != Some(child_txid) {
+                return Err(Error::Spend);
+            }
+            book.reserved.remove(outpoint);
+            Ok(())
+        })
+    }
+
+    /// Reservations for unconfirmed outputs have no ledger coin row. Expose
+    /// those rows so the user can inspect and explicitly release abandoned
+    /// CPFP reservations after verifying transaction status.
+    pub fn pending_cpfp_reservations(&self) -> Vec<(String, String)> {
+        self.book
+            .reserved
+            .iter()
+            .filter(|(outpoint, _)| !self.book.coins.contains_key(*outpoint))
+            .map(|(outpoint, owner)| (outpoint.clone(), owner.clone()))
+            .collect()
+    }
+    fn reserve_replacement(&mut self, psbt: &Psbt, original_txid: &str) -> Result<()> {
+        let replacement_txid = psbt.transaction_id();
+        if replacement_txid == original_txid {
+            return Err(Error::Mismatch);
+        }
+        let inputs = psbt.input_utxos_for_account(&self.account)?;
+        self.edit(|book| {
+            let mut seen = std::collections::BTreeSet::new();
+            for input in &inputs {
+                let key = format!("{}:{}", input.txid, input.vout);
+                if !seen.insert(key.clone()) {
+                    return Err(Error::Mismatch);
+                }
+                let coin = book.coins.get(&key).ok_or(Error::Spend)?;
+                if coin.as_account_input().as_ref() != Some(input)
+                    || !book.eligible_for_replacement(coin, original_txid)
+                {
+                    return Err(Error::Spend);
+                }
+            }
+            let prior_reservations: std::collections::BTreeSet<_> = book
+                .reserved
+                .iter()
+                .filter_map(|(key, owner)| (owner == original_txid).then_some(key.clone()))
+                .collect();
+            if !prior_reservations.is_empty() && prior_reservations != seen {
+                return Err(Error::Mismatch);
+            }
+            for input in inputs {
+                let key = format!("{}:{}", input.txid, input.vout);
+                book.reserved.insert(key, replacement_txid.clone());
             }
             Ok(())
         })
@@ -1136,5 +1583,137 @@ mod password_grant_tests {
         too_long[..4].copy_from_slice(b"HBP1");
         assert!(!is_password_grant(&too_long));
         assert!(!is_password_grant(b"HBP1"));
+    }
+}
+
+#[cfg(test)]
+mod bip84_account_tests {
+    use super::*;
+
+    const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const PASSWORD: &str = "account-index-test-password";
+
+    #[test]
+    fn local_account_one_survives_reopen_and_descriptor_watch_import() {
+        let local_root = tempfile::tempdir().unwrap();
+        let local = Session::create(
+            local_root.path(),
+            Creation::SoftwareAt {
+                words: WORDS,
+                passphrase: "",
+                account_index: 1,
+            },
+            PASSWORD,
+        )
+        .unwrap();
+        let expected_address = local.account().address(0, 7).unwrap();
+        let descriptor = local.book().descriptor.clone();
+        assert_eq!(local.account().account_index(), Some(1));
+
+        drop(local);
+        let reopened = Session::open(local_root.path(), PASSWORD).unwrap();
+        assert_eq!(reopened.account().account_index(), Some(1));
+        assert_eq!(reopened.account().address(0, 7).unwrap(), expected_address);
+
+        let watch_root = tempfile::tempdir().unwrap();
+        let watch = Session::create(
+            watch_root.path(),
+            Creation::Watch {
+                descriptor_or_tpub: &descriptor,
+            },
+            PASSWORD,
+        )
+        .unwrap();
+        assert!(!watch.book().local);
+        assert_eq!(watch.account().account_index(), Some(1));
+        assert_eq!(watch.account().address(0, 7).unwrap(), expected_address);
+        assert_eq!(
+            watch.book().address(watch.account()).unwrap(),
+            watch.account().address(0, 0).unwrap()
+        );
+    }
+}
+
+#[cfg(all(
+    test,
+    not(all(feature = "mainnet", feature = "external-mainnet-signer"))
+))]
+mod bip322_message_tests {
+    use super::*;
+
+    const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const PASSWORD: &str = "bip322-wallet-test-password";
+
+    #[test]
+    fn message_signing_checks_password_and_exact_owned_path() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create(
+            root.path(),
+            Creation::Software {
+                words: WORDS,
+                passphrase: "",
+            },
+            PASSWORD,
+        )
+        .unwrap();
+        let address = session.account().address(0, 0).unwrap();
+        let other_address = session.account().address(0, 1).unwrap();
+        let message = b"wallet-state BIP322 signing test";
+        let approval = wallet_keys::approve_bip322_message(&address, message, true).unwrap();
+
+        assert!(matches!(
+            session.sign_bip322_message(
+                &address,
+                0,
+                0,
+                message,
+                &approval,
+                "incorrect wallet password"
+            ),
+            Err(Error::Unlock)
+        ));
+        assert!(matches!(
+            session.sign_bip322_message(&address, 0, 1, message, &approval, PASSWORD),
+            Err(Error::Mismatch)
+        ));
+        assert!(matches!(
+            session.sign_bip322_message(&other_address, 0, 0, message, &approval, PASSWORD),
+            Err(Error::Mismatch)
+        ));
+
+        let signature = session
+            .sign_bip322_message(&address, 0, 0, message, &approval, PASSWORD)
+            .unwrap();
+        assert!(signature.starts_with("smp"));
+        assert!(wallet_keys::verify_bip322_simple(&address, message, &signature).unwrap());
+    }
+}
+
+#[cfg(all(feature = "mainnet", feature = "external-mainnet-signer"))]
+#[cfg(test)]
+mod external_signer_profile_tests {
+    use super::*;
+
+    #[test]
+    fn local_seed_wallet_creation_is_rejected_before_persisting_any_wallet() {
+        let root = tempfile::tempdir().unwrap();
+        let creations = [
+            Creation::Software {
+                words: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+                passphrase: "",
+            },
+            Creation::Electrum {
+                words: "hedgehog sunset update estate number jungle amount piano friend donate upper wool",
+                passphrase: "",
+            },
+        ];
+
+        for kind in creations {
+            assert!(matches!(
+                Session::create(root.path(), kind, "test password only"),
+                Err(Error::ExternalSignerRequired)
+            ));
+            assert!(!Session::exists(root.path()));
+        }
     }
 }

@@ -4,7 +4,6 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
-source scripts/android-env.sh
 network=${1:?Pass unified or one network}
 version="1.0.0-$network"
 case "$network" in
@@ -15,6 +14,17 @@ case "$network" in
   regtest) name=Regtest;package=org.harbor.regtest;;
   *) exit 2;;
 esac
+if [[ "$network" == unified || "$network" == mainnet ]]; then
+    if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        echo "Refusing unified/Mainnet signing because the source is not inside a Git worktree." >&2
+        exit 2
+    fi
+    if [[ -n "$(git status --porcelain=v1 --untracked-files=all)" ]]; then
+        echo "Refusing unified/Mainnet signing from a dirty source tree; commit tracked and untracked changes first." >&2
+        exit 2
+    fi
+fi
+source scripts/android-env.sh
 keys=${HARBOR_SIGNING_DIR:?Set HARBOR_SIGNING_DIR to an owner-only directory outside the source tree}
 out=${OUT_DIR:-$PWD/dist/$network}
 mkdir -p "$keys"
@@ -60,9 +70,18 @@ if [[ "$network" == unified || "$network" == mainnet ]]; then
     }
     source_tree_json=$(python3 scripts/source-tree-digest.py "$PWD")
     source_tree_sha256=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])' <<<"$source_tree_json")
+    source_git_head=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["git_commit"] or "")' <<<"$source_tree_json")
+    [[ "$source_git_head" =~ ^[0-9a-f]{40,64}$ ]] || {
+        echo "Could not identify the source Git commit for Android provenance" >&2
+        exit 2
+    }
+    source_tree_dirty=0
+    if [[ -n "$(git status --porcelain --untracked-files=all)" ]]; then
+        source_tree_dirty=1
+    fi
     apk_sha256=$(sha256sum "$src" | cut -d' ' -f1)
     for expected in \
-      'format=harbor-android-mainnet-signing-v2' \
+      'format=harbor-android-mainnet-signing-v3' \
       "profile=$network" \
       "mainnet_policy=$mainnet_policy" \
       "mainnet_features=$attested_features" \
@@ -70,6 +89,8 @@ if [[ "$network" == unified || "$network" == mainnet ]]; then
       "mainnet_marker=$mainnet_marker" \
       "apk_sha256=$apk_sha256" \
       "source_tree_sha256=$source_tree_sha256" \
+      "source_git_head=$source_git_head" \
+      "source_tree_dirty=$source_tree_dirty" \
       'ndk_revision=27.1.12297006' \
       'android_platform=36' \
       'build_tools=36.0.0' \
@@ -148,4 +169,5 @@ if [[ "$network" == unified ]]; then
     fi
 fi
 zipalign -c -P 16 4 "$signed"
+scripts/update-apk-checksums.sh "$out" "$(basename "$signed")" "$(basename "$src")"
 sha256sum "$signed"

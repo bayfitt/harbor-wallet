@@ -113,6 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let report = serde_json::json!({
         "network": harbor_net::NAME,
         "watch_only_import": true,
+        "receive_address": first,
         "receive_qr_matches_address": true,
         "address_advances": true,
         "lock_confirmed": true

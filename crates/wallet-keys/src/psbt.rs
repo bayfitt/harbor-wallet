@@ -13,6 +13,7 @@ use crate::{
         hex_decode_32, hex_encode, sha256, sha256d,
     },
 };
+use zeroize::Zeroizing;
 
 const PSBT_MAGIC: &[u8; 5] = b"psbt\xff";
 const MAX_MONEY: u64 = 2_100_000_000_000_000;
@@ -20,7 +21,7 @@ const MAX_FEE_RATE: u64 = 1_000;
 const DUST_LIMIT: u64 = 294;
 const SIGHASH_ALL: u32 = 1;
 const HARDENED: u32 = 1 << 31;
-const BIP84_PATH: [u32; 3] = [84 | HARDENED, harbor_net::COIN_TYPE | HARDENED, HARDENED];
+const BIP84_PURPOSE_PATH: [u32; 2] = [84 | HARDENED, harbor_net::COIN_TYPE | HARDENED];
 const ELECTRUM_SINGLE_PATH: [u32; 1] = [HARDENED];
 const MAX_PSBT_SIZE: usize = 4 * 1024 * 1024;
 // 4,000,000 WU minus the header, count and minimum witness coinbase.
@@ -46,6 +47,35 @@ pub struct TaprootUtxo {
     pub value_sats: u64,
     /// The x-only key committed by the `OP_1 PUSH32` witness program.
     pub output_xonly_pubkey: [u8; 32],
+}
+
+/// A transaction input whose referenced output data has been checked against the PSBT maps.
+/// `script_pubkey` is included verbatim so a reviewer can inspect script types without assuming
+/// that the input belongs to the active account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PsbtInputDetails {
+    pub index: usize,
+    /// Conventional display-order transaction id.
+    pub txid: String,
+    pub vout: u32,
+    pub value_sats: u64,
+    pub script_pubkey: Vec<u8>,
+    pub sequence: u32,
+}
+
+/// An output from the unsigned transaction, with its exact script bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PsbtOutputDetails {
+    pub index: usize,
+    pub value_sats: u64,
+    pub script_pubkey: Vec<u8>,
+}
+
+/// Read-only transaction details in the order encoded by the PSBT.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PsbtTransactionDetails {
+    pub inputs: Vec<PsbtInputDetails>,
+    pub outputs: Vec<PsbtOutputDetails>,
 }
 
 /// One private key assigned to a Taproot input in a PSBT.
@@ -352,6 +382,87 @@ impl Psbt {
         hex_encode(&txid)
     }
 
+    /// Returns the exact input prevout metadata and output scripts in transaction order.
+    ///
+    /// Every input must supply either a witness UTXO or a complete previous transaction. When
+    /// both are present, they must agree byte-for-byte. Complete previous transactions are
+    /// parsed and checked against the unsigned transaction's txid and output index. Witness-only
+    /// values remain PSBT-declared metadata and are not proof that the output exists on-chain.
+    /// This accessor does not infer account ownership or claim that scripts are consensus-valid.
+    pub fn transaction_details(&self) -> Result<PsbtTransactionDetails> {
+        match self.format {
+            PsbtFormat::V0 => validate_unsigned_tx(&self.tx)?,
+            PsbtFormat::V2 { .. } => validate_v2_transaction(&self.tx)?,
+        }
+        if self.tx.inputs.is_empty() || self.tx.outputs.is_empty() {
+            return Err(WalletError::InvalidTransaction);
+        }
+        if self.tx.inputs.len() != self.inputs.len() || self.tx.outputs.len() != self.outputs.len()
+        {
+            return Err(WalletError::InvalidPsbt);
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut inputs = Vec::with_capacity(self.inputs.len());
+        for (index, (txin, input)) in self.tx.inputs.iter().zip(&self.inputs).enumerate() {
+            if txin.vout == u32::MAX || !seen.insert((txin.previous_txid, txin.vout)) {
+                return Err(WalletError::InvalidPsbt);
+            }
+            let previous_output = if let Some(previous_bytes) = &input.non_witness_utxo {
+                let previous = parse_previous_transaction(previous_bytes)?;
+                if previous.txid != txin.previous_txid {
+                    return Err(WalletError::InvalidPsbt);
+                }
+                let output = previous
+                    .outputs
+                    .get(txin.vout as usize)
+                    .ok_or(WalletError::InvalidPsbt)?;
+                if input
+                    .witness_utxo
+                    .as_ref()
+                    .is_some_and(|witness_output| witness_output != output)
+                {
+                    return Err(WalletError::InvalidPsbt);
+                }
+                output.clone()
+            } else {
+                input
+                    .witness_utxo
+                    .as_ref()
+                    .ok_or(WalletError::MissingUtxo)?
+                    .clone()
+            };
+            if previous_output.value_sats == 0 || previous_output.value_sats > MAX_MONEY {
+                return Err(WalletError::InvalidAmount);
+            }
+
+            let mut txid = txin.previous_txid;
+            txid.reverse();
+            inputs.push(PsbtInputDetails {
+                index,
+                txid: hex_encode(&txid),
+                vout: txin.vout,
+                value_sats: previous_output.value_sats,
+                script_pubkey: previous_output.script_pubkey.clone(),
+                sequence: txin.sequence,
+            });
+        }
+
+        let outputs = self
+            .tx
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(index, output)| PsbtOutputDetails {
+                index,
+                value_sats: output.value_sats,
+                script_pubkey: output.script_pubkey.clone(),
+            })
+            .collect();
+
+        Ok(PsbtTransactionDetails { inputs, outputs })
+    }
+
     /// Returns each declared input in display txid order after checking its witness UTXO and
     /// unique supported wallet derivation key against the P2WPKH script. Compare these values with the
     /// wallet's independent UTXO ledger before approving an imported PSBT.
@@ -542,6 +653,329 @@ pub fn create_taproot_psbt(
         fee_rate_sat_vbyte,
         change_index,
     )
+}
+
+/// Builds a PSBTv0 opt-in RBF replacement by reducing exactly one verified P2WPKH change output.
+///
+/// Rates use sat/kvB, matching Bitcoin Core's fee-rate units. The replacement fee is at least
+/// both `target_feerate_sat_per_kvb` for the new transaction's conservative estimated vsize and
+/// the old PSBT-declared fee plus `incremental_relay_fee_sat_per_kvb` for that vsize. The latter
+/// mirrors BIP125's incremental-bandwidth fee rule. Explicit opt-in is required: at least one
+/// input sequence must be less than `0xffff_fffe`. This API does not infer inherited signaling.
+///
+/// The checked format is deliberately narrow: PSBTv0, P2WPKH inputs with a witness UTXO in each
+/// input map, and no unknown or proprietary fields. Every output that claims a change derivation
+/// must be the one output verified against `account`. All outpoints, sequences, and non-change
+/// outputs are preserved.
+/// Standard partial signatures and final witnesses are cleared because the output change invalidates
+/// them. The caller must present and obtain fresh approval/signatures for the returned PSBT.
+///
+/// This is transaction construction, not a relay guarantee. It cannot inspect the mempool,
+/// establish that PSBT-declared prevouts are confirmed or current, apply package/cluster replacement
+/// policy, or know whether a node will accept the replacement. The caller must check prevouts
+/// against its wallet ledger and review the new PSBT before signing or broadcasting. Bitcoin Core
+/// v32.1 defaults to full-RBF and applies additional mempool rules; this API's explicit opt-in gate
+/// is a wallet safety policy, not a statement about current Core relay requirements.
+pub fn create_rbf_replacement(
+    original: &Psbt,
+    account: &Account,
+    incremental_relay_fee_sat_per_kvb: u64,
+    target_feerate_sat_per_kvb: u64,
+) -> Result<Psbt> {
+    if original.psbt_version() != 0
+        || !original.global_unknown.is_empty()
+        || original
+            .inputs
+            .iter()
+            .any(|input| !input.unknown.is_empty())
+        || original
+            .outputs
+            .iter()
+            .any(|output| !output.unknown.is_empty())
+    {
+        return Err(WalletError::UnsupportedFeeBump);
+    }
+    if incremental_relay_fee_sat_per_kvb == 0
+        || target_feerate_sat_per_kvb == 0
+        || incremental_relay_fee_sat_per_kvb > MAX_FEE_RATE * 1_000
+        || target_feerate_sat_per_kvb > MAX_FEE_RATE * 1_000
+    {
+        return Err(WalletError::FeeRateOutOfRange);
+    }
+
+    let review = review_psbt_with_account(original, account)?;
+    if !original
+        .tx
+        .inputs
+        .iter()
+        .any(|input| input.sequence < u32::MAX - 1)
+    {
+        return Err(WalletError::RbfNotSignaled);
+    }
+    if original.inputs.iter().any(|input| {
+        input
+            .witness_utxo
+            .as_ref()
+            .is_none_or(|utxo| p2wpkh_hash(&utxo.script_pubkey).is_none())
+    }) {
+        return Err(WalletError::UnsupportedFeeBump);
+    }
+
+    let mut change_index = None;
+    for (index, output) in review.outputs.iter().enumerate() {
+        if output.change_candidate {
+            if change_index.replace(index).is_some() || !output.change_verified {
+                return Err(WalletError::AmbiguousChange);
+            }
+        } else if output.change_verified {
+            return Err(WalletError::AmbiguousChange);
+        }
+    }
+    let change_index = change_index.ok_or(WalletError::AmbiguousChange)?;
+
+    // Do not carry malformed or unverifiable signatures through a transaction mutation.
+    // Valid old signatures are still cleared below and must be obtained again for the replacement.
+    verify_psbt_signatures(original)?;
+
+    let vbytes = review.estimated_vbytes;
+    let target_fee = fee_for_rate(target_feerate_sat_per_kvb, vbytes)?;
+    let incremental_fee = fee_for_rate(incremental_relay_fee_sat_per_kvb, vbytes)?;
+    let fee_after_incremental = review
+        .fee_sats
+        .checked_add(incremental_fee)
+        .ok_or(WalletError::InvalidAmount)?;
+    let required_fee = target_fee.max(fee_after_incremental);
+    let fee_increase = required_fee
+        .checked_sub(review.fee_sats)
+        .ok_or(WalletError::InvalidTransaction)?;
+
+    let original_change = &original.tx.outputs[change_index];
+    let new_change_value = original_change
+        .value_sats
+        .checked_sub(fee_increase)
+        .ok_or(WalletError::ChangeWouldBeDust)?;
+    let dust = active_script_dust_threshold(&original_change.script_pubkey)
+        .ok_or(WalletError::UnsupportedFeeBump)?;
+    if new_change_value < dust {
+        return Err(WalletError::ChangeWouldBeDust);
+    }
+
+    let mut replacement = original.clone();
+    replacement.tx.outputs[change_index].value_sats = new_change_value;
+    for input in &mut replacement.inputs {
+        input.partial_signatures.clear();
+        input.tap_key_signature = None;
+        input.final_witness = None;
+    }
+
+    let replacement_review = review_psbt_with_account(&replacement, account)?;
+    if replacement_review.fee_sats != required_fee
+        || replacement_review.estimated_vbytes != vbytes
+        || replacement_review.fee_sats <= review.fee_sats
+        || !replacement_review.outputs[change_index].change_verified
+        || !replacement_review.warnings.is_empty()
+    {
+        return Err(WalletError::InvalidTransaction);
+    }
+    verify_psbt_signatures(&replacement)?;
+    Ok(replacement)
+}
+
+/// Builds a CPFP child that spends one account-owned output from a fully signed PSBTv0 parent.
+///
+/// `expected_parent_txid` must be the txid observed by the caller in its mempool source. This
+/// function compares that value with the signed PSBT's stable SegWit txid; it does not connect to
+/// a node or verify mempool membership. Before presenting the child for signing or relay, callers
+/// must independently confirm that the exact parent is still in the mempool and atomically
+/// reserve/revalidate the selected outpoint against the wallet ledger. The selected parent's
+/// output must have one exact BIP32 derivation that verifies against `account`.
+///
+/// The target package and minimum child rates use sat/kvB, matching Bitcoin Core's fee units.
+/// The child contains one P2WPKH input and one account-verified P2WPKH change output. Unsupported
+/// parent PSBT fields, ambiguous output derivations, unverified signatures, non-SegWit inputs,
+/// arithmetic overflow, and dust outputs fail closed. Package policy and actual relay acceptance
+/// remain the caller's responsibility.
+pub fn create_cpfp_child(
+    parent: &Psbt,
+    expected_parent_txid: &str,
+    parent_output_index: usize,
+    account: &Account,
+    target_package_feerate_sat_per_kvb: u64,
+    minimum_child_feerate_sat_per_kvb: u64,
+    change_index: u32,
+) -> Result<Psbt> {
+    if parent.psbt_version() != 0
+        || !parent.global_unknown.is_empty()
+        || parent.inputs.iter().any(|input| !input.unknown.is_empty())
+        || parent
+            .outputs
+            .iter()
+            .any(|output| !output.unknown.is_empty())
+    {
+        return Err(WalletError::UnsupportedCpfp);
+    }
+    if target_package_feerate_sat_per_kvb == 0
+        || minimum_child_feerate_sat_per_kvb == 0
+        || target_package_feerate_sat_per_kvb > MAX_FEE_RATE * 1_000
+        || minimum_child_feerate_sat_per_kvb > MAX_FEE_RATE * 1_000
+    {
+        return Err(WalletError::FeeRateOutOfRange);
+    }
+    if change_index & HARDENED != 0 {
+        return Err(WalletError::InvalidDerivation);
+    }
+
+    // Require a complete, cryptographically verified parent. Only the supported native witness
+    // input types pass review/extraction, so adding witness signatures cannot change its txid.
+    let _ = extract_signed_transaction(parent)?;
+    let parent_review = review_psbt_with_account(parent, account)?;
+    if !parent_review.warnings.is_empty() {
+        return Err(WalletError::UnsupportedCpfp);
+    }
+    let expected_txid = parse_display_txid(expected_parent_txid)?;
+    let actual_txid = parse_display_txid(&parent.transaction_id())?;
+    if expected_txid != actual_txid {
+        return Err(WalletError::ParentTxidMismatch);
+    }
+
+    let parent_output = parent
+        .tx
+        .outputs
+        .get(parent_output_index)
+        .ok_or(WalletError::InvalidTransaction)?;
+    let parent_psbt_output = parent
+        .outputs
+        .get(parent_output_index)
+        .ok_or(WalletError::InvalidPsbt)?;
+    if parent_psbt_output.derivations.len() != 1 {
+        return Err(WalletError::InputNotOwned);
+    }
+    let (parent_public_key, parent_derivation) = parent_psbt_output
+        .derivations
+        .iter()
+        .next()
+        .ok_or(WalletError::InputNotOwned)?;
+    let (branch_pos, index_pos) =
+        known_keypath_positions(&parent_derivation.path).ok_or(WalletError::InputNotOwned)?;
+    let parent_branch = parent_derivation.path[branch_pos];
+    let parent_key_index = parent_derivation.path[index_pos];
+    if parent_branch > 1 || parent_key_index >= HARDENED {
+        return Err(WalletError::InputNotOwned);
+    }
+    let fingerprint = account
+        .master_fingerprint()
+        .ok_or(WalletError::InputNotOwned)?;
+    let derived_parent_public_key = account.derive_public_key(parent_branch, parent_key_index)?;
+    if parent_derivation.fingerprint != fingerprint
+        || !account_keypath_matches(
+            account,
+            &parent_derivation.path,
+            parent_branch,
+            parent_key_index,
+        )
+        || &derived_parent_public_key != parent_public_key
+        || p2wpkh_script(&hash160(parent_public_key)) != parent_output.script_pubkey
+        || p2wpkh_hash(&parent_output.script_pubkey).is_none()
+    {
+        return Err(WalletError::InputNotOwned);
+    }
+
+    let parent_vout =
+        u32::try_from(parent_output_index).map_err(|_| WalletError::InvalidTransaction)?;
+    let child_input_type = InputType::P2wpkh;
+    let change_public_key = account.derive_public_key(1, change_index)?;
+    let change_script = p2wpkh_script(&hash160(&change_public_key));
+    let child_shape = [TxOut {
+        value_sats: 1,
+        script_pubkey: change_script.clone(),
+    }];
+    let child_vbytes = estimated_weight(&[child_input_type], &child_shape)?.div_ceil(4);
+    let package_vbytes = parent_review
+        .estimated_vbytes
+        .checked_add(child_vbytes)
+        .ok_or(WalletError::InvalidAmount)?;
+    let target_package_fee = fee_for_rate(target_package_feerate_sat_per_kvb, package_vbytes)?;
+    let target_child_fee = target_package_fee.saturating_sub(parent_review.fee_sats);
+    let minimum_child_fee = fee_for_rate(minimum_child_feerate_sat_per_kvb, child_vbytes)?;
+    let child_fee = target_child_fee.max(minimum_child_fee);
+    let maximum_child_fee = fee_for_rate(MAX_FEE_RATE * 1_000, child_vbytes)?;
+    if child_fee > maximum_child_fee {
+        return Err(WalletError::FeeRateOutOfRange);
+    }
+    let change_value = parent_output
+        .value_sats
+        .checked_sub(child_fee)
+        .ok_or(WalletError::ChangeWouldBeDust)?;
+    let dust = active_script_dust_threshold(&change_script).ok_or(WalletError::InvalidAddress)?;
+    if change_value < dust || change_value > MAX_MONEY {
+        return Err(WalletError::ChangeWouldBeDust);
+    }
+
+    let mut input_derivations = BTreeMap::new();
+    input_derivations.insert(*parent_public_key, parent_derivation.clone());
+    let mut output_derivations = BTreeMap::new();
+    output_derivations.insert(
+        change_public_key,
+        Bip32Derivation {
+            fingerprint,
+            path: account_derivation_path(account, 1, change_index),
+        },
+    );
+    let child = Psbt {
+        tx: Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_txid: actual_txid,
+                vout: parent_vout,
+                sequence: u32::MAX - 1,
+            }],
+            outputs: vec![TxOut {
+                value_sats: change_value,
+                script_pubkey: change_script,
+            }],
+            lock_time: 0,
+        },
+        inputs: vec![PsbtInput {
+            witness_utxo: Some(parent_output.clone()),
+            sighash_type: Some(SIGHASH_ALL),
+            derivations: input_derivations,
+            ..PsbtInput::default()
+        }],
+        outputs: vec![PsbtOutput {
+            derivations: output_derivations,
+            unknown: BTreeMap::new(),
+        }],
+        format: PsbtFormat::V0,
+        global_unknown: BTreeMap::new(),
+    };
+    let child_review = review_psbt_with_account(&child, account)?;
+    let child_details = child.transaction_details()?;
+    let child_input = child_details
+        .inputs
+        .first()
+        .ok_or(WalletError::InvalidTransaction)?;
+    if child_input.txid != parent.transaction_id()
+        || child_input.vout != parent_vout
+        || child_review.fee_sats != child_fee
+        || child_review.estimated_vbytes != child_vbytes
+        || !child_review.warnings.is_empty()
+        || !child_review.outputs[0].change_verified
+    {
+        return Err(WalletError::InvalidTransaction);
+    }
+    Ok(child)
+}
+
+fn fee_for_rate(rate_sat_per_kvb: u64, vbytes: u64) -> Result<u64> {
+    let numerator = rate_sat_per_kvb
+        .checked_mul(vbytes)
+        .ok_or(WalletError::InvalidAmount)?;
+    let whole = numerator / 1_000;
+    if numerator % 1_000 == 0 {
+        Ok(whole)
+    } else {
+        whole.checked_add(1).ok_or(WalletError::InvalidAmount)
+    }
 }
 
 fn create_for_account(
@@ -1135,7 +1569,19 @@ pub fn approve_review(review: &PsbtReview, user_confirmed: bool) -> Result<Signi
 }
 
 /// Signs and finalizes supported P2WPKH inputs only when the supplied approval matches this PSBT.
+/// Changes are committed only after all requested signatures pass verification.
 pub fn sign_psbt(
+    wallet: &SigningWallet,
+    psbt: &mut Psbt,
+    approval: &SigningApproval,
+) -> Result<()> {
+    let mut candidate = psbt.clone();
+    sign_psbt_candidate(wallet, &mut candidate, approval)?;
+    *psbt = candidate;
+    Ok(())
+}
+
+fn sign_psbt_candidate(
     wallet: &SigningWallet,
     psbt: &mut Psbt,
     approval: &SigningApproval,
@@ -1196,7 +1642,7 @@ pub fn sign_psbt(
             return Err(WalletError::InputNotOwned);
         }
         let sighash = bip143_sighash(&psbt.tx, &psbt.inputs, index)?;
-        let field = k256::FieldBytes::from(*secret);
+        let field = Zeroizing::new(k256::FieldBytes::from(*secret));
         let signing_key = SigningKey::from_bytes(&field).map_err(|_| WalletError::CryptoFailure)?;
         let signature: Signature = signing_key
             .sign_prehash(&sighash)
@@ -1225,7 +1671,20 @@ pub fn sign_psbt(
 
 /// Signs Taproot key-path inputs with caller-supplied, already-recovered private keys.
 /// Every unsigned P2TR input must have exactly one key; other unsigned input types are rejected.
+/// Changes are committed only after all requested signatures pass verification.
 pub fn sign_taproot_psbt(
+    account: &Account,
+    psbt: &mut Psbt,
+    signing_inputs: Vec<TaprootSigningInput>,
+    approval: &SigningApproval,
+) -> Result<()> {
+    let mut candidate = psbt.clone();
+    sign_taproot_psbt_candidate(account, &mut candidate, signing_inputs, approval)?;
+    *psbt = candidate;
+    Ok(())
+}
+
+fn sign_taproot_psbt_candidate(
     account: &Account,
     psbt: &mut Psbt,
     signing_inputs: Vec<TaprootSigningInput>,
@@ -1461,7 +1920,10 @@ fn account_keypath_matches(
 }
 
 fn known_keypath_positions(path: &[u32]) -> Option<(usize, usize)> {
-    if path.len() == BIP84_PATH.len() + 2 && path[..BIP84_PATH.len()] == BIP84_PATH {
+    if path.len() == BIP84_PURPOSE_PATH.len() + 3
+        && path[..BIP84_PURPOSE_PATH.len()] == BIP84_PURPOSE_PATH
+        && path[2] & HARDENED != 0
+    {
         Some((3, 4))
     } else if path.len() == ELECTRUM_SINGLE_PATH.len() + 2
         && path[..ELECTRUM_SINGLE_PATH.len()] == ELECTRUM_SINGLE_PATH
@@ -1940,9 +2402,6 @@ fn validate_unsigned_tx(tx: &Transaction) -> Result<()> {
     if tx.inputs.is_empty() || tx.outputs.is_empty() || tx.version < 1 || tx.version > 3 {
         return Err(WalletError::InvalidTransaction);
     }
-    if tx.inputs.iter().any(|input| input.sequence == 0) {
-        return Err(WalletError::InvalidTransaction);
-    }
     if tx.outputs.iter().any(|output| {
         if output.script_pubkey.first() == Some(&0x6a) {
             output.value_sats != 0
@@ -2387,6 +2846,46 @@ mod tests {
         Utxo::new(txid, 1, 100_000, 0, 0)
     }
 
+    fn rbf_psbt(wallet: &SigningWallet, fee_rate_sat_vbyte: u64, payment_sats: u64) -> Psbt {
+        let destination = wallet.address(0, 1).unwrap();
+        let mut psbt = create_psbt(
+            wallet,
+            &[sample_utxo(wallet, 'a')],
+            &[Payment::new(destination, payment_sats)],
+            fee_rate_sat_vbyte,
+            3,
+        )
+        .unwrap();
+        // Explicit opt-in per BIP125: 0xffff_fffd is strictly below 0xffff_fffe.
+        psbt.tx.inputs[0].sequence = u32::MAX - 2;
+        psbt
+    }
+
+    fn signed_cpfp_parent(wallet: &SigningWallet, payment_sats: u64) -> Psbt {
+        let destination = wallet.address(0, 4).unwrap();
+        let mut parent = create_psbt(
+            wallet,
+            &[sample_utxo(wallet, 'c')],
+            &[Payment::new(destination, payment_sats)],
+            1,
+            3,
+        )
+        .unwrap();
+        let review = review_psbt_with_account(&parent, wallet.account()).unwrap();
+        let approval = approve_review(&review, true).unwrap();
+        sign_psbt(wallet, &mut parent, &approval).unwrap();
+        parent
+    }
+
+    fn verified_change_index(psbt: &Psbt, account: &Account) -> usize {
+        review_psbt_with_account(psbt, account)
+            .unwrap()
+            .outputs
+            .iter()
+            .position(|output| output.change_verified)
+            .unwrap()
+    }
+
     #[test]
     fn creates_reviews_signs_and_extracts_testnet_transaction() {
         let wallet = test_wallet();
@@ -2420,16 +2919,583 @@ mod tests {
     }
 
     #[test]
+    fn zero_sequence_with_zero_lock_time_is_reviewable_in_psbt_v0_and_v2() {
+        let wallet = test_wallet();
+        let mut psbt = create_psbt(
+            &wallet,
+            &[sample_utxo(&wallet, '2')],
+            &[Payment::new(wallet.address(0, 1).unwrap(), 50_000)],
+            2,
+            0,
+        )
+        .unwrap();
+        psbt.tx.lock_time = 0;
+        psbt.tx.inputs[0].sequence = 0;
+
+        // PSBTv0 import runs review during parsing. Bitcoin Core considers nLockTime=0 final
+        // regardless of nSequence; sequence zero must not be rejected as transaction-invalid.
+        let v0_bytes = psbt.serialize().unwrap();
+        let imported_v0 = parse_psbt(&v0_bytes).unwrap();
+        assert_eq!(imported_v0.psbt_version(), 0);
+        let v0_review = review_psbt_with_account(&imported_v0, wallet.account()).unwrap();
+        assert_eq!(v0_review.lock_time, 0);
+        assert_eq!(
+            imported_v0.transaction_details().unwrap().inputs[0].sequence,
+            0
+        );
+
+        // The equivalent PSBTv2 representation must have the same acceptance behavior.
+        let mut v2 = imported_v0;
+        v2.format = PsbtFormat::V2 {
+            fallback_lock_time: Some(0),
+            tx_modifiable: None,
+        };
+        v2.inputs[0].v2_sequence_present = true;
+        let v2_bytes = v2.serialize().unwrap();
+        let imported_v2 = parse_psbt(&v2_bytes).unwrap();
+        assert_eq!(imported_v2.psbt_version(), 2);
+        let v2_review = review_psbt_with_account(&imported_v2, wallet.account()).unwrap();
+        assert_eq!(v2_review.lock_time, 0);
+        assert_eq!(
+            imported_v2.transaction_details().unwrap().inputs[0].sequence,
+            0
+        );
+    }
+
+    #[test]
+    fn account_one_watch_descriptor_builds_reviews_and_signs_psbt_round_trip() {
+        let root_signer = test_wallet();
+        let signer = root_signer.account_at(1).unwrap();
+        let (receive_descriptor, change_descriptor) = signer.descriptors().unwrap();
+        let watch_account = Account::from_descriptor(&receive_descriptor).unwrap();
+        let change_account = Account::from_descriptor(&change_descriptor).unwrap();
+        assert_eq!(watch_account.account_index(), Some(1));
+        assert_eq!(change_account.account_index(), Some(1));
+        assert_eq!(
+            watch_account.address(0, 7).unwrap(),
+            signer.address(0, 7).unwrap()
+        );
+
+        let coin = sample_utxo(&signer, '6');
+        let draft = create_watch_psbt(
+            &watch_account,
+            std::slice::from_ref(&coin),
+            &[Payment::new(signer.address(0, 9).unwrap(), 50_000)],
+            2,
+            4,
+        )
+        .unwrap();
+        let mut psbt = parse_psbt(&draft.serialize().unwrap()).unwrap();
+        assert_eq!(psbt.input_utxos().unwrap(), vec![coin.clone()]);
+        assert_eq!(
+            psbt.input_utxos_for_account(&watch_account).unwrap(),
+            vec![coin]
+        );
+        assert_eq!(
+            psbt.input_utxos_for_account(root_signer.account())
+                .unwrap_err(),
+            WalletError::InputNotOwned
+        );
+
+        let review = review_psbt_with_account(&psbt, &watch_account).unwrap();
+        let verified_change = review.outputs.iter().find(|output| output.change_verified);
+        assert!(verified_change.is_some());
+        assert_eq!(
+            review
+                .outputs
+                .iter()
+                .filter(|output| output.change_candidate)
+                .count(),
+            1
+        );
+        let approval = approve_review(&review, true).unwrap();
+        sign_psbt(&signer, &mut psbt, &approval).unwrap();
+        verify_psbt_signatures(&psbt).unwrap();
+        let raw = extract_signed_transaction(&psbt).unwrap();
+        assert_eq!(&raw[..4], &2i32.to_le_bytes());
+
+        let imported_signed = parse_psbt(&psbt.serialize().unwrap()).unwrap();
+        assert!(imported_signed.is_finalized());
+        verify_psbt_signatures(&imported_signed).unwrap();
+        assert_eq!(
+            imported_signed
+                .input_utxos_for_account(&watch_account)
+                .unwrap(),
+            psbt.input_utxos_for_account(&watch_account).unwrap()
+        );
+    }
+
+    #[test]
+    fn account_one_psbt_rejects_wrong_coin_type_and_account_origin() {
+        let root_signer = test_wallet();
+        let signer = root_signer.account_at(1).unwrap();
+        let coin = sample_utxo(&signer, '7');
+        let mut psbt = create_psbt(
+            &signer,
+            &[coin],
+            &[Payment::new(signer.address(0, 10).unwrap(), 50_000)],
+            2,
+            4,
+        )
+        .unwrap();
+        let derivation = psbt.inputs[0].derivations.values_mut().next().unwrap();
+        derivation.path[1] ^= 1;
+        assert_eq!(psbt.input_utxos().unwrap_err(), WalletError::InputNotOwned);
+
+        let mut psbt = create_psbt(
+            &signer,
+            &[sample_utxo(&signer, '8')],
+            &[Payment::new(signer.address(0, 11).unwrap(), 50_000)],
+            2,
+            4,
+        )
+        .unwrap();
+        let derivation = psbt.inputs[0].derivations.values_mut().next().unwrap();
+        derivation.path[2] = HARDENED;
+        assert_eq!(
+            psbt.input_utxos_for_account(signer.account()).unwrap_err(),
+            WalletError::InputNotOwned
+        );
+    }
+
+    #[test]
+    fn account_one_psbt_still_checks_fingerprint_branch_index_and_script() {
+        let signer = test_wallet().account_at(1).unwrap();
+        let draft = create_psbt(
+            &signer,
+            &[sample_utxo(&signer, '9')],
+            &[Payment::new(signer.address(0, 12).unwrap(), 50_000)],
+            2,
+            4,
+        )
+        .unwrap();
+
+        let mut wrong_fingerprint = draft.clone();
+        wrong_fingerprint.inputs[0]
+            .derivations
+            .values_mut()
+            .next()
+            .unwrap()
+            .fingerprint[0] ^= 1;
+        assert_eq!(
+            wrong_fingerprint
+                .input_utxos_for_account(signer.account())
+                .unwrap_err(),
+            WalletError::InputNotOwned
+        );
+
+        let mut wrong_branch = draft.clone();
+        wrong_branch.inputs[0]
+            .derivations
+            .values_mut()
+            .next()
+            .unwrap()
+            .path[3] = 1;
+        assert_eq!(
+            wrong_branch
+                .input_utxos_for_account(signer.account())
+                .unwrap_err(),
+            WalletError::InputNotOwned
+        );
+
+        let mut wrong_index = draft.clone();
+        wrong_index.inputs[0]
+            .derivations
+            .values_mut()
+            .next()
+            .unwrap()
+            .path[4] = 1;
+        assert_eq!(
+            wrong_index
+                .input_utxos_for_account(signer.account())
+                .unwrap_err(),
+            WalletError::InputNotOwned
+        );
+
+        let mut wrong_script = draft;
+        wrong_script.inputs[0]
+            .witness_utxo
+            .as_mut()
+            .unwrap()
+            .script_pubkey = p2wpkh_script(&[0x42; 20]);
+        assert_eq!(
+            wrong_script.input_utxos().unwrap_err(),
+            WalletError::InputNotOwned
+        );
+    }
+
+    #[test]
+    fn rbf_replacement_meets_target_and_incremental_fees_and_preserves_other_outputs() {
+        let wallet = test_wallet();
+        let original = rbf_psbt(&wallet, 2, 50_000);
+        let original_review = review_psbt_with_account(&original, wallet.account()).unwrap();
+        let change_index = verified_change_index(&original, wallet.account());
+        let input_details = original.transaction_details().unwrap().inputs;
+        let non_change_outputs: Vec<_> = original
+            .tx
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != change_index)
+            .map(|(_, output)| serialize_txout(output))
+            .collect();
+        let old_change_script = original.tx.outputs[change_index].script_pubkey.clone();
+        let old_change_value = original.tx.outputs[change_index].value_sats;
+
+        let replacement = create_rbf_replacement(&original, wallet.account(), 100, 10_000).unwrap();
+        let replacement_review = review_psbt_with_account(&replacement, wallet.account()).unwrap();
+        let incremental_fee = fee_for_rate(100, replacement_review.estimated_vbytes).unwrap();
+        let target_fee = fee_for_rate(10_000, replacement_review.estimated_vbytes).unwrap();
+        assert_eq!(replacement.psbt_version(), 0);
+        assert_eq!(
+            replacement_review.estimated_vbytes,
+            original_review.estimated_vbytes
+        );
+        assert_eq!(
+            replacement_review.fee_sats,
+            target_fee.max(original_review.fee_sats + incremental_fee)
+        );
+        assert!(replacement_review.fee_sats >= target_fee);
+        assert!(replacement_review.fee_sats >= original_review.fee_sats + incremental_fee);
+        assert_eq!(
+            replacement.transaction_details().unwrap().inputs,
+            input_details
+        );
+        assert_eq!(
+            replacement.tx.inputs[0].sequence,
+            original.tx.inputs[0].sequence
+        );
+        assert_eq!(replacement.tx.outputs.len(), original.tx.outputs.len());
+        assert_eq!(
+            replacement.tx.outputs[change_index].script_pubkey,
+            old_change_script
+        );
+        assert!(replacement.tx.outputs[change_index].value_sats < old_change_value);
+        assert!(replacement.tx.outputs[change_index].value_sats >= DUST_LIMIT);
+        let replacement_non_change: Vec<_> = replacement
+            .tx
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != change_index)
+            .map(|(_, output)| serialize_txout(output))
+            .collect();
+        assert_eq!(replacement_non_change, non_change_outputs);
+        assert!(replacement.inputs[0].partial_signatures.is_empty());
+        assert!(replacement.inputs[0].tap_key_signature.is_none());
+        assert!(replacement.inputs[0].final_witness.is_none());
+    }
+
+    #[test]
+    fn cpfp_child_meets_package_and_child_floor_and_spends_verified_parent_change() {
+        let wallet = test_wallet();
+        let parent = signed_cpfp_parent(&wallet, 50_000);
+        let parent_txid = parent.transaction_id();
+        let parent_review = review_psbt_with_account(&parent, wallet.account()).unwrap();
+        let parent_output_index = verified_change_index(&parent, wallet.account());
+        let parent_output_value = parent.tx.outputs[parent_output_index].value_sats;
+        let target_package_rate = 25_000;
+        let minimum_child_rate = 1_000;
+
+        let child = create_cpfp_child(
+            &parent,
+            &parent_txid,
+            parent_output_index,
+            wallet.account(),
+            target_package_rate,
+            minimum_child_rate,
+            7,
+        )
+        .unwrap();
+        let child_review = review_psbt_with_account(&child, wallet.account()).unwrap();
+        let child_details = child.transaction_details().unwrap();
+        assert_eq!(child.psbt_version(), 0);
+        assert_eq!(child_details.inputs.len(), 1);
+        assert_eq!(child_details.inputs[0].txid, parent_txid);
+        assert_eq!(child_details.inputs[0].vout, parent_output_index as u32);
+        assert_eq!(child_details.inputs[0].value_sats, parent_output_value);
+        assert_eq!(
+            child_review.fee_sats,
+            child_review.input_total_sats - child_review.output_total_sats
+        );
+        assert!(child_review.outputs[0].change_verified);
+        assert!(child_review.warnings.is_empty());
+
+        let package_vbytes = parent_review.estimated_vbytes + child_review.estimated_vbytes;
+        let package_fee = parent_review.fee_sats + child_review.fee_sats;
+        assert!(package_fee * 1_000 >= target_package_rate * package_vbytes);
+        assert!(
+            child_review.fee_sats * 1_000 >= minimum_child_rate * child_review.estimated_vbytes
+        );
+    }
+
+    #[test]
+    fn cpfp_rejects_output_index_spoof_mismatched_txid_and_invalid_rates() {
+        let wallet = test_wallet();
+        let parent = signed_cpfp_parent(&wallet, 50_000);
+        let parent_txid = parent.transaction_id();
+        let change_index = verified_change_index(&parent, wallet.account());
+
+        // Index zero pays a wallet address, but the parent PSBT carries no derivation for it.
+        // Selecting its index cannot substitute for proving ownership from the PSBT metadata.
+        assert!(matches!(
+            create_cpfp_child(&parent, &parent_txid, 0, wallet.account(), 25_000, 1_000, 7,),
+            Err(WalletError::InputNotOwned)
+        ));
+
+        let mut wrong_txid = parent_txid.clone();
+        let replacement = if wrong_txid.starts_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        wrong_txid.replace_range(0..1, &replacement.to_string());
+        assert!(matches!(
+            create_cpfp_child(
+                &parent,
+                &wrong_txid,
+                change_index,
+                wallet.account(),
+                25_000,
+                1_000,
+                7,
+            ),
+            Err(WalletError::ParentTxidMismatch)
+        ));
+        assert!(matches!(
+            create_cpfp_child(
+                &parent,
+                &parent_txid,
+                change_index,
+                wallet.account(),
+                0,
+                1_000,
+                7,
+            ),
+            Err(WalletError::FeeRateOutOfRange)
+        ));
+        assert!(matches!(
+            create_cpfp_child(
+                &parent,
+                &parent_txid,
+                change_index,
+                wallet.account(),
+                u64::MAX,
+                1_000,
+                7,
+            ),
+            Err(WalletError::FeeRateOutOfRange)
+        ));
+    }
+
+    #[test]
+    fn cpfp_rejects_dust_and_parent_with_unsupported_non_segwit_input() {
+        let wallet = test_wallet();
+        let parent = signed_cpfp_parent(&wallet, 98_000);
+        let parent_txid = parent.transaction_id();
+        let change_index = verified_change_index(&parent, wallet.account());
+        assert!(matches!(
+            create_cpfp_child(
+                &parent,
+                &parent_txid,
+                change_index,
+                wallet.account(),
+                10_000,
+                1_000,
+                7,
+            ),
+            Err(WalletError::ChangeWouldBeDust)
+        ));
+
+        let mut unsupported = signed_cpfp_parent(&wallet, 50_000);
+        let unsupported_change_index = verified_change_index(&unsupported, wallet.account());
+        unsupported.inputs[0]
+            .witness_utxo
+            .as_mut()
+            .unwrap()
+            .script_pubkey = p2pkh_script(&[0x42; 20]);
+        assert!(matches!(
+            create_cpfp_child(
+                &unsupported,
+                &unsupported.transaction_id(),
+                unsupported_change_index,
+                wallet.account(),
+                25_000,
+                1_000,
+                7,
+            ),
+            Err(WalletError::InvalidTransaction | WalletError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn rbf_replacement_adds_incremental_fee_even_when_target_rate_is_already_met() {
+        let wallet = test_wallet();
+        let mut original = rbf_psbt(&wallet, 2, 50_000);
+        let change_index = verified_change_index(&original, wallet.account());
+        // Simulate an original transaction whose absolute fee already exceeds the requested
+        // target feerate, so the incremental relay requirement is the binding condition.
+        original.tx.outputs[change_index].value_sats -= 5_000;
+        let old_review = review_psbt_with_account(&original, wallet.account()).unwrap();
+        let replacement =
+            create_rbf_replacement(&original, wallet.account(), 100_000, 1_000).unwrap();
+        let new_review = review_psbt_with_account(&replacement, wallet.account()).unwrap();
+        let increment = fee_for_rate(100_000, new_review.estimated_vbytes).unwrap();
+        assert!(old_review.fee_sats >= fee_for_rate(1_000, old_review.estimated_vbytes).unwrap());
+        assert_eq!(new_review.fee_sats, old_review.fee_sats + increment);
+    }
+
+    #[test]
+    fn rbf_replacement_requires_explicit_opt_in_and_one_unambiguous_verified_change() {
+        let wallet = test_wallet();
+        let ordinary = create_psbt(
+            &wallet,
+            &[sample_utxo(&wallet, 'b')],
+            &[Payment::new(wallet.address(0, 1).unwrap(), 50_000)],
+            2,
+            3,
+        )
+        .unwrap();
+        assert!(matches!(
+            create_rbf_replacement(&ordinary, wallet.account(), 100, 2_000),
+            Err(WalletError::RbfNotSignaled)
+        ));
+
+        let mut duplicate = rbf_psbt(&wallet, 100, 50_000);
+        let change_index = verified_change_index(&duplicate, wallet.account());
+        let mut second_change = duplicate.tx.outputs[change_index].clone();
+        second_change.value_sats = DUST_LIMIT;
+        duplicate.tx.outputs.push(second_change);
+        duplicate
+            .outputs
+            .push(duplicate.outputs[change_index].clone());
+        assert!(matches!(
+            create_rbf_replacement(&duplicate, wallet.account(), 100, 2_000),
+            Err(WalletError::AmbiguousChange)
+        ));
+
+        let mut forged_change = rbf_psbt(&wallet, 2, 50_000);
+        let change_index = verified_change_index(&forged_change, wallet.account());
+        forged_change.outputs[change_index]
+            .derivations
+            .values_mut()
+            .next()
+            .unwrap()
+            .fingerprint[0] ^= 1;
+        assert!(matches!(
+            create_rbf_replacement(&forged_change, wallet.account(), 100, 2_000),
+            Err(WalletError::AmbiguousChange)
+        ));
+
+        let mut no_change = rbf_psbt(&wallet, 2, 50_000);
+        let change_index = verified_change_index(&no_change, wallet.account());
+        no_change.tx.outputs.remove(change_index);
+        no_change.outputs.remove(change_index);
+        assert!(matches!(
+            create_rbf_replacement(&no_change, wallet.account(), 100, 2_000),
+            Err(WalletError::AmbiguousChange)
+        ));
+    }
+
+    #[test]
+    fn rbf_replacement_rejects_dust_exhausted_change_and_rates_outside_bounds() {
+        let wallet = test_wallet();
+        let mut nearly_dust = rbf_psbt(&wallet, 1, 50_000);
+        let change_index = verified_change_index(&nearly_dust, wallet.account());
+        nearly_dust.tx.outputs[change_index].value_sats = DUST_LIMIT + 100;
+        assert!(matches!(
+            create_rbf_replacement(&nearly_dust, wallet.account(), 1_000, 1_000),
+            Err(WalletError::ChangeWouldBeDust)
+        ));
+        assert!(matches!(
+            create_rbf_replacement(&nearly_dust, wallet.account(), u64::MAX, 1_000),
+            Err(WalletError::FeeRateOutOfRange)
+        ));
+        assert_eq!(fee_for_rate(u64::MAX, 2), Err(WalletError::InvalidAmount));
+    }
+
+    #[test]
+    fn rbf_replacement_rejects_unsupported_psbt_versions_and_unknown_fields() {
+        let wallet = test_wallet();
+        let original = rbf_psbt(&wallet, 2, 50_000);
+        let mut v2 = original.clone();
+        v2.format = PsbtFormat::V2 {
+            fallback_lock_time: Some(0),
+            tx_modifiable: Some(0b011),
+        };
+        assert!(matches!(
+            create_rbf_replacement(&v2, wallet.account(), 100, 2_000),
+            Err(WalletError::UnsupportedFeeBump)
+        ));
+
+        let mut unknown = original;
+        unknown.global_unknown.insert(vec![0xfc, 1], vec![0x42]);
+        assert!(matches!(
+            create_rbf_replacement(&unknown, wallet.account(), 100, 2_000),
+            Err(WalletError::UnsupportedFeeBump)
+        ));
+
+        let mut taproot_input = create_taproot_psbt(
+            wallet.account(),
+            &[TaprootUtxo::new("42".repeat(32), 0, 100_000, [0x22; 32])],
+            &[Payment::new(wallet.address(0, 2).unwrap(), 50_000)],
+            2,
+            3,
+        )
+        .unwrap();
+        taproot_input.tx.inputs[0].sequence = u32::MAX - 2;
+        assert!(matches!(
+            create_rbf_replacement(&taproot_input, wallet.account(), 100, 2_000),
+            Err(WalletError::UnsupportedFeeBump)
+        ));
+    }
+
+    #[test]
+    fn rbf_replacement_clears_signatures_and_rejects_the_old_approval() {
+        let wallet = test_wallet();
+        let mut original = rbf_psbt(&wallet, 2, 50_000);
+        let original_review = review_psbt_with_account(&original, wallet.account()).unwrap();
+        let old_approval = approve_review(&original_review, true).unwrap();
+        sign_psbt(&wallet, &mut original, &old_approval).unwrap();
+        assert!(original.is_finalized());
+
+        let mut replacement =
+            create_rbf_replacement(&original, wallet.account(), 100, 2_000).unwrap();
+        assert!(!replacement.is_finalized());
+        assert!(replacement.inputs[0].partial_signatures.is_empty());
+        assert!(replacement.inputs[0].final_witness.is_none());
+        assert_eq!(
+            sign_psbt(&wallet, &mut replacement, &old_approval).unwrap_err(),
+            WalletError::ApprovalMismatch
+        );
+        assert!(replacement.inputs[0].final_witness.is_none());
+    }
+
+    #[test]
     fn zero_value_op_returns_are_reviewed_and_bound_to_the_signature() {
         let wallet = test_wallet();
         let coin = sample_utxo(&wallet, '1');
         let first = [0x6a, 0x01, 0x42];
         let second = [0x6a, 0x02, 0x43, 0x44];
-        let psbt =
-            create_watch_psbt_with_data(wallet.account(), &[coin], &[], &[&first, &second], 2, 0)
-                .unwrap();
+        let psbt = create_watch_psbt_with_data(
+            wallet.account(),
+            std::slice::from_ref(&coin),
+            &[],
+            &[&first, &second],
+            2,
+            0,
+        )
+        .unwrap();
         let mut imported = parse_psbt(&psbt.serialize().unwrap()).unwrap();
         let review = review_psbt_with_account(&imported, wallet.account()).unwrap();
+        let details = imported.transaction_details().unwrap();
+        assert_eq!(details.inputs.len(), 1);
+        assert_eq!(details.inputs[0].txid, coin.txid);
+        assert_eq!(details.inputs[0].vout, coin.vout);
+        assert_eq!(details.inputs[0].value_sats, coin.value_sats);
+        assert_eq!(details.inputs[0].sequence, imported.tx.inputs[0].sequence);
+        assert_eq!(details.outputs[0].script_pubkey, first);
+        assert_eq!(details.outputs[1].script_pubkey, second);
         assert_eq!(review.outputs[0].amount_sats, 0);
         assert_eq!(
             review.outputs[0].data.as_ref().unwrap().sha256,
@@ -2458,6 +3524,65 @@ mod tests {
         let signed = extract_signed_transaction(&imported).unwrap();
         assert!(signed.windows(first.len()).any(|bytes| bytes == first));
         assert!(signed.windows(second.len()).any(|bytes| bytes == second));
+    }
+
+    #[test]
+    fn transaction_details_verify_non_witness_utxo_and_reject_ambiguous_prevouts() {
+        let wallet = test_wallet();
+        let mut psbt = create_psbt(
+            &wallet,
+            &[sample_utxo(&wallet, '2')],
+            &[Payment::new(wallet.address(0, 5).unwrap(), 30_000)],
+            1,
+            5,
+        )
+        .unwrap();
+        let prevout = psbt.inputs[0].witness_utxo.take().unwrap();
+        let previous = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                previous_txid: [0; 32],
+                vout: u32::MAX,
+                sequence: u32::MAX,
+            }],
+            // The fixture UTXO uses output index 1.
+            outputs: vec![prevout.clone(), prevout.clone()],
+            lock_time: 0,
+        };
+        let previous_bytes = serialize_unsigned_tx(&previous);
+        psbt.tx.inputs[0].previous_txid = sha256d(&previous_bytes);
+        psbt.inputs[0].non_witness_utxo = Some(previous_bytes);
+
+        let details = psbt.transaction_details().unwrap();
+        let mut expected_txid = psbt.tx.inputs[0].previous_txid;
+        expected_txid.reverse();
+        assert_eq!(details.inputs[0].txid, hex_encode(&expected_txid));
+        assert_eq!(details.inputs[0].vout, 1);
+        assert_eq!(details.inputs[0].value_sats, prevout.value_sats);
+        assert_eq!(details.inputs[0].script_pubkey, prevout.script_pubkey);
+
+        let mut missing_output = psbt.clone();
+        missing_output.tx.inputs[0].vout = 2;
+        assert_eq!(
+            missing_output.transaction_details().unwrap_err(),
+            WalletError::InvalidPsbt
+        );
+
+        let mut mismatched_witness = psbt.clone();
+        let mut wrong = prevout;
+        wrong.value_sats -= 1;
+        mismatched_witness.inputs[0].witness_utxo = Some(wrong);
+        assert_eq!(
+            mismatched_witness.transaction_details().unwrap_err(),
+            WalletError::InvalidPsbt
+        );
+
+        let mut missing_utxo = psbt;
+        missing_utxo.inputs[0].non_witness_utxo = None;
+        assert_eq!(
+            missing_utxo.transaction_details().unwrap_err(),
+            WalletError::MissingUtxo
+        );
     }
 
     #[test]
@@ -2667,6 +3792,23 @@ mod tests {
         let review = review_psbt(&full).unwrap();
         assert_eq!(review.transaction_version, 2);
         assert_eq!(review.lock_time, 10_000);
+        let details = full.transaction_details().unwrap();
+        assert_eq!(details.inputs.len(), 1);
+        let mut expected_txid = full.tx.inputs[0].previous_txid;
+        expected_txid.reverse();
+        assert_eq!(details.inputs[0].txid, hex_encode(&expected_txid));
+        assert_eq!(details.inputs[0].vout, 0);
+        assert_eq!(details.inputs[0].value_sats, 999_999_000);
+        assert_eq!(details.inputs[0].sequence, 0xffff_fffe);
+        assert_eq!(
+            details.inputs[0].script_pubkey,
+            full.inputs[0].witness_utxo.as_ref().unwrap().script_pubkey
+        );
+        assert_eq!(details.outputs.len(), full.tx.outputs.len());
+        for (reviewed, tx_output) in details.outputs.iter().zip(&full.tx.outputs) {
+            assert_eq!(reviewed.value_sats, tx_output.value_sats);
+            assert_eq!(reviewed.script_pubkey, tx_output.script_pubkey);
+        }
 
         // BIP 370 explicitly lists a PSBTv2 with undefined bit 3 set as valid.
         // Preserve the complete flags byte so forward-compatible data survives import/export.
@@ -2818,6 +3960,93 @@ mod tests {
         sign_psbt(&wallet, &mut signed, &approval).unwrap();
         signed.inputs[0].final_witness.as_mut().unwrap()[0][10] ^= 1;
         assert!(verify_psbt_signatures(&signed).is_err());
+    }
+
+    #[test]
+    fn p2wpkh_signing_is_atomic_when_a_later_input_is_not_owned() {
+        let wallet = test_wallet();
+        let mut psbt = create_psbt(
+            &wallet,
+            &[sample_utxo(&wallet, '3'), sample_utxo(&wallet, '4')],
+            &[Payment::new(wallet.address(0, 2).unwrap(), 100_000)],
+            2,
+            2,
+        )
+        .unwrap();
+        psbt.inputs[1].witness_utxo.as_mut().unwrap().script_pubkey = p2wpkh_script(&[0x42; 20]);
+        psbt.inputs[1].derivations.clear();
+
+        let approval = approve_review(
+            &review_psbt_with_account(&psbt, wallet.account()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let original = psbt.serialize().unwrap();
+
+        assert_eq!(
+            sign_psbt(&wallet, &mut psbt, &approval).unwrap_err(),
+            WalletError::InputNotOwned
+        );
+        assert_eq!(psbt.serialize().unwrap(), original);
+        assert!(
+            psbt.inputs
+                .iter()
+                .all(|input| input.final_witness.is_none())
+        );
+    }
+
+    #[test]
+    fn taproot_signing_is_atomic_when_a_later_input_has_no_key() {
+        let wallet = test_wallet();
+        let mut first_secret = [0u8; 32];
+        first_secret[31] = 3;
+        let first_key =
+            DerivedSecretKey::from_zeroizing_bytes(zeroize::Zeroizing::new(first_secret)).unwrap();
+        let first_output = first_key.xonly_public_key().unwrap().0;
+
+        let mut second_secret = [0u8; 32];
+        second_secret[31] = 4;
+        let second_key =
+            DerivedSecretKey::from_zeroizing_bytes(zeroize::Zeroizing::new(second_secret)).unwrap();
+        let second_output = second_key.xonly_public_key().unwrap().0;
+
+        let mut psbt = create_taproot_psbt(
+            wallet.account(),
+            &[
+                TaprootUtxo::new("53".repeat(32), 0, 100_000, first_output),
+                TaprootUtxo::new("54".repeat(32), 1, 100_000, second_output),
+            ],
+            &[Payment::new(wallet.address(0, 1).unwrap(), 150_000)],
+            2,
+            0,
+        )
+        .unwrap();
+        let approval = approve_review(
+            &review_psbt_with_account(&psbt, wallet.account()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let original = psbt.serialize().unwrap();
+
+        assert_eq!(
+            sign_taproot_psbt(
+                wallet.account(),
+                &mut psbt,
+                vec![TaprootSigningInput {
+                    input_index: 0,
+                    secret_key: first_key,
+                }],
+                &approval,
+            )
+            .unwrap_err(),
+            WalletError::InputNotOwned
+        );
+        assert_eq!(psbt.serialize().unwrap(), original);
+        assert!(
+            psbt.inputs
+                .iter()
+                .all(|input| input.final_witness.is_none())
+        );
     }
 
     #[test]

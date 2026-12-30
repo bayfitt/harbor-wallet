@@ -22,7 +22,7 @@ use chain::{
 use transport::{Duplex, Endpoint, Gate, Role, Router};
 use wallet_policy::{Conditions, NetworkPolicy};
 
-use super::{Invoice, Observation};
+use super::{HistoryReadiness, Invoice, Observation};
 use crate::{CompanionError, Result};
 
 const MAX_MONEY_SATS: u64 = 2_100_000_000_000_000;
@@ -53,6 +53,7 @@ pub trait HistorySource {
 pub struct Electrum {
     client: Option<ElectrumClient<Box<dyn Duplex>>>,
     endpoint: EndpointRoute,
+    readiness: HistoryReadiness,
     root: PathBuf,
     // Keep the Router alive for the lifetime of Tor-backed streams.
     _router: Option<Router>,
@@ -71,12 +72,21 @@ impl Electrum {
     /// `tcp://127.0.0.1:PORT`. Other endpoints use Harbor's Tor Router and
     /// network gate; `ssl://` uses verified TLS and `tcp://` is limited by the
     /// transport parser to v3 onion hosts. There is no direct-network fallback.
-    pub fn open(endpoint: &str, root: &Path) -> Result<Self> {
+    pub fn open(endpoint: &str, root: &Path, readiness: HistoryReadiness) -> Result<Self> {
         crate::check_private_directory(root)?;
         let headers = HeaderChain::active().map_err(chain_error)?;
+        let endpoint = endpoint_route(endpoint)?;
+        if matches!(&readiness, HistoryReadiness::LocalRbitcoin { .. })
+            && !matches!(&endpoint, EndpointRoute::Loopback(_))
+        {
+            return Err(invalid(
+                "local rbitcoin index readiness requires a loopback Electrum endpoint",
+            ));
+        }
         let mut source = Self {
             client: None,
-            endpoint: endpoint_route(endpoint)?,
+            endpoint,
+            readiness,
             root: root.to_path_buf(),
             _router: None,
             headers,
@@ -351,6 +361,8 @@ impl Electrum {
         validate_invoice_batch(invoices)?;
 
         let (tip_height, subscribed_tip) = self.subscribe_and_sync(now)?;
+        let expected_hash = subscribed_tip.hash().to_display_hex();
+        self.readiness.check_through(tip_height, &expected_hash)?;
         let mut tx_cache = BTreeMap::<Txid, Transaction>::new();
         let mut tx_heights = BTreeMap::<Txid, i64>::new();
         let mut verified_merkle = BTreeSet::<(Txid, u32)>::new();
@@ -464,6 +476,7 @@ impl Electrum {
         if final_height != tip_height || final_header != subscribed_tip {
             return Err(invalid("Electrum tip changed during the payment poll"));
         }
+        self.readiness.check_through(tip_height, &expected_hash)?;
         Ok(output)
     }
 }
@@ -667,6 +680,7 @@ mod tests {
             first
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
+            reply_once(&mut first, json!(["fixture", "1.4"]));
             reply_once(&mut first, json!(hex::encode(genesis.serialize())));
             drop(first); // simulate the server closing an idle connection
 
@@ -674,13 +688,19 @@ mod tests {
             second
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
+            reply_once(&mut second, json!(["fixture", "1.4"]));
             reply_once(&mut second, json!(hex::encode(genesis.serialize())));
             reply_once(&mut second, subscribe(0, genesis));
             reply_once(&mut second, subscribe(0, genesis));
         });
         let root = tempfile::tempdir().unwrap();
         crate::restrict_directory(root.path()).unwrap();
-        let mut source = Electrum::open(&format!("tcp://127.0.0.1:{port}"), root.path()).unwrap();
+        let mut source = Electrum::open(
+            &format!("tcp://127.0.0.1:{port}"),
+            root.path(),
+            HistoryReadiness::ExplicitlyTrusted,
+        )
+        .unwrap();
 
         assert!(
             source
@@ -700,6 +720,35 @@ mod tests {
             .unwrap();
         assert!(recovered.is_empty());
         server.join().unwrap();
+    }
+
+    #[cfg(feature = "regtest")]
+    #[test]
+    fn behind_local_index_cannot_report_an_empty_invoice_as_awaiting() {
+        let genesis = BlockHeader::active_genesis();
+        let (invoice, _) = invoice_fixture(10_000);
+        let mut source = source_with(vec![
+            json!(hex::encode(genesis.serialize())),
+            subscribe(0, genesis),
+        ]);
+        source.readiness = HistoryReadiness::AlwaysBehind;
+
+        let error = source
+            .observe(
+                &[invoice],
+                1,
+                u64::from(ChainNetwork::active().params().genesis_time) + 10,
+            )
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("scripthash index is behind"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            source.client.is_none(),
+            "failed poll discards the Electrum stream"
+        );
     }
 
     #[cfg(feature = "regtest")]
@@ -920,8 +969,12 @@ mod tests {
     }
 
     #[cfg(feature = "regtest")]
-    fn source_with(results: Vec<Value>) -> Electrum {
+    fn source_with(responses: Vec<Value>) -> Electrum {
         let mut lines = Vec::new();
+        // Every active Electrum connection negotiates `server.version` before
+        // asking for the selected network's genesis header.
+        let mut results = vec![json!(["fixture", "1.4"])];
+        results.extend(responses);
         for (index, result) in results.into_iter().enumerate() {
             let id = index + 1;
             lines.extend_from_slice(
@@ -940,6 +993,7 @@ mod tests {
         Electrum {
             client: Some(client),
             endpoint: EndpointRoute::Loopback(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1)),
+            readiness: HistoryReadiness::ExplicitlyTrusted,
             root: PathBuf::new(),
             _router: None,
             headers: HeaderChain::active().unwrap(),

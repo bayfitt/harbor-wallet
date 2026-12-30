@@ -19,10 +19,14 @@ const MAX_STANDARD_TX_WEIGHT: usize = 400_000;
 const CORE_DEFAULT_DATACARRIER_BYTES: usize = 100_000;
 const MAX_NO_WITNESS_TRANSACTION_WEIGHT: usize =
     MAX_BLOCK_WEIGHT - BLOCK_HEADER_WEIGHT - TWO_TRANSACTION_COUNT_WEIGHT - MIN_COINBASE_WEIGHT;
-// Without witness, the largest single push in a minimal one-input/one-output
-// transaction uses a 5-byte script-length CompactSize and 6 script bytes
-// before its payload.
-const MAX_BLOCK_FEASIBLE_DATA_PAYLOAD_BYTES: usize = MAX_NO_WITNESS_TRANSACTION_WEIGHT / 4 - 70;
+// This is a theoretical per-output ceiling for a minimal legacy transaction:
+// version (4), one-input count and input (1 + 41), one-output count (1),
+// value (8), a 5-byte CompactSize script length, locktime (4), and the
+// 6-byte OP_RETURN/PUSHDATA4 prefix. `build` applies the exact weight bound to
+// the supplied transaction, including its actual output count and witness.
+const MINIMAL_LEGACY_OP_RETURN_FIXED_BYTES: usize = 4 + 1 + 41 + 1 + 8 + 5 + 4 + 6;
+const MAX_BLOCK_FEASIBLE_DATA_PAYLOAD_BYTES: usize =
+    MAX_NO_WITNESS_TRANSACTION_WEIGHT / 4 - MINIMAL_LEGACY_OP_RETURN_FIXED_BYTES;
 
 /// Read-only size facts for the two relevant limits. This is not a general
 /// standardness or relay check.
@@ -111,13 +115,14 @@ fn push(out: &mut Vec<u8>, s: &str) -> Result<()> {
 
 /// Construct an OP_RETURN script with the shortest length prefix for `payload`.
 /// Single-byte payloads use an explicit length byte so their exact file byte is
-/// present in the script. The 10,000-byte script execution limit does not apply
-/// to an OP_RETURN output: consensus weight, rather than script execution,
-/// bounds this data.
+/// present in the script. This ceiling only describes one OP_RETURN output in
+/// a minimal legacy transaction with a minimal coinbase reserved in the block;
+/// `build` checks the exact weight for the actual transaction. OP_RETURN is
+/// unspendable, so the script execution size limit does not bound its payload.
 pub(crate) fn op_return_script(payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() > MAX_BLOCK_FEASIBLE_DATA_PAYLOAD_BYTES {
         return Err(Invalid(
-            "Data payload cannot fit in a consensus-valid block.",
+            "Data payload exceeds the single-output block-weight ceiling.",
         ));
     }
     let length = u32::try_from(payload.len())
@@ -180,8 +185,8 @@ pub(crate) fn append_data_output(raw_tx: &[u8], payload: &[u8]) -> Result<Vec<u8
 }
 
 /// Return the current transaction weight and OP_RETURN size checks. The Core
-/// limits are the v30+ defaults; other standardness checks still depend on the
-/// target node, its version, and its configuration.
+/// limits are Bitcoin Core v32.1 defaults; other standardness checks still
+/// depend on the target node, its version, and its configuration.
 pub(crate) fn assess(raw_tx: &[u8]) -> Result<Assessment> {
     let tx = Transaction::parse_with_limit(raw_tx, MAX_BLOCK_WEIGHT)
         .map_err(|_| Invalid("Malformed transaction. No action taken."))?;
@@ -393,6 +398,8 @@ mod tests {
             );
         }
         assert_eq!(MAX_BLOCK_FEASIBLE_DATA_PAYLOAD_BYTES, 999_787);
+        assert_eq!(MINIMAL_LEGACY_OP_RETURN_FIXED_BYTES, 70);
+        assert_eq!(MAX_NO_WITNESS_TRANSACTION_WEIGHT, 3_999_428);
         assert!(op_return_script(&vec![0x5a; 999_788]).is_err());
     }
 
@@ -488,6 +495,92 @@ mod tests {
         draft.outputs[0].script_pubkey =
             hex::encode(op_return_script(&vec![0x5a; 999_739]).unwrap());
         assert!(build(&serde_json::to_vec(&draft).unwrap()).is_err());
+    }
+
+    #[test]
+    fn p2wpkh_witness_and_coinbase_reserve_have_exact_payload_boundary() {
+        let mut draft = minimum_draft();
+        // A common P2WPKH witness has a 73-byte signature and a 33-byte key:
+        // 1-byte item count + (1 + 73) + (1 + 33) = 109 witness bytes,
+        // plus the 2-byte marker/flag.
+        draft.inputs[0].witness = vec!["30".repeat(73), "02".repeat(33)];
+        draft.outputs[0].script_pubkey =
+            hex::encode(op_return_script(&vec![0x5a; 999_712]).unwrap());
+
+        let wire = build(&serde_json::to_vec(&draft).unwrap()).unwrap();
+        let assessment = assess(&wire).unwrap();
+        assert_eq!(assessment.max_transaction_weight_wu, 3_999_240);
+        assert_eq!(assessment.weight_wu, 3_999_239);
+
+        draft.outputs[0].script_pubkey =
+            hex::encode(op_return_script(&vec![0x5a; 999_713]).unwrap());
+        assert!(build(&serde_json::to_vec(&draft).unwrap()).is_err());
+    }
+
+    #[test]
+    fn multiple_op_returns_fit_only_when_their_compactsize_weight_fits() {
+        let mut draft = minimum_draft();
+        let each_payload = 499_884;
+        draft.outputs = vec![
+            Output {
+                value_sats: 0,
+                script_pubkey: hex::encode(op_return_script(&vec![0x5a; each_payload]).unwrap()),
+            },
+            Output {
+                value_sats: 0,
+                script_pubkey: hex::encode(op_return_script(&vec![0xa5; each_payload]).unwrap()),
+            },
+        ];
+        let wire = build(&serde_json::to_vec(&draft).unwrap()).unwrap();
+        let assessment = assess(&wire).unwrap();
+        assert_eq!(assessment.weight_wu, 3_999_428);
+        assert_eq!(assessment.max_transaction_weight_wu, 3_999_428);
+        assert_eq!(assessment.op_return_script_bytes, 999_780);
+        assert!(assessment.core_default_datacarrier_exceeded);
+
+        draft.outputs[1].script_pubkey =
+            hex::encode(op_return_script(&vec![0xa5; each_payload + 1]).unwrap());
+        assert!(build(&serde_json::to_vec(&draft).unwrap()).is_err());
+    }
+
+    #[test]
+    fn core_datacarrier_policy_counts_combined_op_return_script_bytes() {
+        let mut draft = minimum_draft();
+        // Each script is exactly 50,000 bytes, including OP_RETURN and push
+        // prefix bytes; Core's 100,000-byte default therefore accepts the sum.
+        draft.outputs = vec![
+            Output {
+                value_sats: 0,
+                script_pubkey: hex::encode(op_return_script(&vec![0x5a; 49_996]).unwrap()),
+            },
+            Output {
+                value_sats: 0,
+                script_pubkey: hex::encode(op_return_script(&vec![0xa5; 49_996]).unwrap()),
+            },
+        ];
+        let at_limit = build(&serde_json::to_vec(&draft).unwrap()).unwrap();
+        let assessment = assess(&at_limit).unwrap();
+        assert_eq!(
+            assessment.op_return_script_bytes,
+            CORE_DEFAULT_DATACARRIER_BYTES
+        );
+        assert!(!assessment.core_default_datacarrier_exceeded);
+        assert!(assessment.core_default_standard_weight_exceeded);
+        assert!(assessment.core_default_limits_exceeded);
+
+        draft.outputs.push(Output {
+            value_sats: 0,
+            script_pubkey: hex::encode(op_return_script(&[0x01]).unwrap()),
+        });
+        let above_limit = build(&serde_json::to_vec(&draft).unwrap()).unwrap();
+        let assessment = assess(&above_limit).unwrap();
+        assert_eq!(
+            assessment.op_return_script_bytes,
+            CORE_DEFAULT_DATACARRIER_BYTES + 3
+        );
+        assert!(assessment.core_default_datacarrier_exceeded);
+        assert!(assessment.core_default_standard_weight_exceeded);
+        assert!(assessment.core_default_limits_exceeded);
     }
 
     #[test]

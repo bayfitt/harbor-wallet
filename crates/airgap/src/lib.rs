@@ -312,7 +312,11 @@ impl Reader {
     }
     fn read_public(&self, text: &str) -> Result<Option<Payload>> {
         let s = text.trim();
-        if !s.is_ascii() || s.bytes().any(|b| b.is_ascii_control()) {
+        let bsms = self.kind == Kind::Cosigner && s.starts_with("BSMS 1.0\n");
+        if !s.is_ascii()
+            || s.bytes()
+                .any(|b| b.is_ascii_control() && !(bsms && b == b'\n'))
+        {
             return Err(Error::Format);
         }
         let item = match self.kind {
@@ -320,8 +324,14 @@ impl Reader {
                 Payload::Multisig(multisig::Policy::from_descriptor(s).map_err(|_| Error::Format)?)
             }
             Kind::Cosigner => {
-                multisig::validate_cosigner(s).map_err(|_| Error::Format)?;
-                Payload::Cosigner(s.to_owned())
+                if bsms {
+                    let record = multisig::BsmsKeyRecord::parse(s).map_err(|_| Error::Format)?;
+                    record.account().map_err(|_| Error::Format)?;
+                    Payload::Cosigner(record.key().to_owned())
+                } else {
+                    multisig::validate_cosigner(s).map_err(|_| Error::Format)?;
+                    Payload::Cosigner(s.to_owned())
+                }
             }
             _ => return Err(Error::Format),
         };
@@ -340,7 +350,12 @@ impl Reader {
             return Ok(Some(Payload::Psbt(data.to_vec())));
         }
         let text = std::str::from_utf8(data).map_err(|_| Error::Format)?.trim();
-        if !text.is_ascii() || text.bytes().any(|b| b.is_ascii_control()) {
+        let bsms = self.kind == Kind::Cosigner && text.starts_with("BSMS 1.0\n");
+        if !text.is_ascii()
+            || text
+                .bytes()
+                .any(|b| b.is_ascii_control() && !(bsms && b == b'\n'))
+        {
             return Err(Error::Format);
         }
         if self.kind == Kind::Invitation && (text.len() > 232 || !text.starts_with("B$2B")) {

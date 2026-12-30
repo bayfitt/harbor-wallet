@@ -293,15 +293,28 @@ fn challenge_approval_cancel_and_route_are_bound_to_verified_intent() {
     let bob = invite(&mut hosted, "bob", 25);
     let server = LoopbackServer::start(hosted, 7);
     let wallet_dir = tempfile::tempdir().unwrap();
-    let mut session = Session::create(
-        wallet_dir.path(),
-        Creation::Software {
-            words: WORDS,
-            passphrase: "",
-        },
-        PASSWORD,
-    )
-    .unwrap();
+    let mut session = if wallet_state::EXTERNAL_MAINNET_SIGNER_ONLY {
+        let signer = wallet_keys::restore_mnemonic(WORDS, "").unwrap();
+        let descriptor = signer.account().descriptor(0).unwrap();
+        Session::create(
+            wallet_dir.path(),
+            Creation::Watch {
+                descriptor_or_tpub: &descriptor,
+            },
+            PASSWORD,
+        )
+        .unwrap()
+    } else {
+        Session::create(
+            wallet_dir.path(),
+            Creation::Software {
+                words: WORDS,
+                passphrase: "",
+            },
+            PASSWORD,
+        )
+        .unwrap()
+    };
 
     let enroll_alice = session.join_tower(&alice, PASSWORD, NOW).unwrap();
     let response = exchange(&mut session, server.address, &enroll_alice, NOW + 1);

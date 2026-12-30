@@ -609,13 +609,19 @@ mod tests {
         let mut bridge = Bridge::default();
         let root = tempfile::tempdir().unwrap();
         let output = prepare_output_dir(&root.path().join("public-chain")).unwrap();
-        for height in 1..=8 {
-            let path = format!(
-                "{}/../../fixtures/testnet4/block-{height}.bin",
-                env!("CARGO_MANIFEST_DIR")
-            );
-            let raw = fs::read(path).unwrap();
-            let block = Block::parse(&raw).unwrap();
+        let blocks: [&[u8]; 8] = [
+            include_bytes!("../../../fixtures/testnet4/block-1.bin"),
+            include_bytes!("../../../fixtures/testnet4/block-2.bin"),
+            include_bytes!("../../../fixtures/testnet4/block-3.bin"),
+            include_bytes!("../../../fixtures/testnet4/block-4.bin"),
+            include_bytes!("../../../fixtures/testnet4/block-5.bin"),
+            include_bytes!("../../../fixtures/testnet4/block-6.bin"),
+            include_bytes!("../../../fixtures/testnet4/block-7.bin"),
+            include_bytes!("../../../fixtures/testnet4/block-8.bin"),
+        ];
+        for (index, raw) in blocks.into_iter().enumerate() {
+            let height = index as u32 + 1;
+            let block = Block::parse(raw).unwrap();
             headers.append(block.header, 1_790_000_000).unwrap();
             let evidence = bridge.process(&headers, &block).unwrap();
             assert_eq!(evidence.height(), height);

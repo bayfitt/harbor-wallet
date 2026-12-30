@@ -488,15 +488,28 @@ mod tests {
     const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     fn session(root: &Path) -> Session {
-        let mut session = Session::create(
-            root,
-            Creation::Software {
-                words: WORDS,
-                passphrase: "",
-            },
-            PASSWORD,
-        )
-        .unwrap();
+        let mut session = if crate::EXTERNAL_MAINNET_SIGNER_ONLY {
+            let signer = wallet_keys::restore_mnemonic(WORDS, "").unwrap();
+            let descriptor = signer.account().descriptor(0).unwrap();
+            Session::create(
+                root,
+                Creation::Watch {
+                    descriptor_or_tpub: &descriptor,
+                },
+                PASSWORD,
+            )
+            .unwrap()
+        } else {
+            Session::create(
+                root,
+                Creation::Software {
+                    words: WORDS,
+                    passphrase: "",
+                },
+                PASSWORD,
+            )
+            .unwrap()
+        };
         session
             .edit(|book| {
                 book.source = Source::Blocks;

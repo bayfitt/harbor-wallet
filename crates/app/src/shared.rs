@@ -9,6 +9,7 @@ use multisig::{Input, Packet, Policy};
 use std::collections::BTreeSet;
 use sync_engine::time;
 use wallet_view::{Icon as I, Mode, Page};
+use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub(crate) struct Shared {
@@ -23,11 +24,36 @@ pub(crate) struct Shared {
     fee: u64,
     packet: Option<Packet>,
     reviewed: Option<[u8; 32]>,
+    pub(crate) pending_bsms_dat: Option<Zeroizing<String>>,
 }
 fn title(policy: &Policy) -> String {
     format!("{} of {} signatures", policy.threshold(), policy.count())
 }
 impl Controller {
+    fn add_shared_member(&mut self, member: String) -> Result<()> {
+        if self.shared.members.len() >= 15 {
+            return Err(Invalid("Up to 15 cosigners."));
+        }
+        multisig::validate_cosigner(&member)?;
+        let mut candidate = self.shared.members.clone();
+        candidate.push(member);
+        if candidate.len() >= 2 {
+            Policy::new(2, &candidate)?;
+        }
+        self.shared.members = candidate;
+        Ok(())
+    }
+
+    fn ask_bsms_token(&mut self, detail: &str) -> Effect {
+        self.ask(
+            Prompt::ShareBsmsToken,
+            "BIP129 token",
+            detail,
+            "password",
+            "",
+        )
+    }
+
     pub(crate) fn shared_page(&self) -> Result<Page> {
         use Screen::*;
         let s = self.session()?;
@@ -178,7 +204,7 @@ impl Controller {
             }
             SharedKeys => {
                 let mut p = heading("Add cosigners");
-                p.intro="Exchange public keys over a channel you trust. Never share a seed or private key. Use a different wallet for each signer.".into();
+                p.intro="Exchange public keys or verified BIP129 BSMS key records over a channel you trust. Never share a seed or private key. Use a different wallet for each signer.".into();
                 if !state.mine.is_empty() {
                     p.mode = Mode::Receive;
                     p.qr = Some(state.mine.clone());
@@ -392,7 +418,7 @@ impl Controller {
                 let r = s.validate_shared(packet, time())?;
                 let mut p = heading("Review multisig");
                 p.intro = format!(
-                    "{} of {} signatures collected on every input.",
+                    "{} of {} signatures collected on every input. Prevout scripts match the saved shared policy.",
                     r.signatures, r.required
                 );
                 if wallet_state::EXTERNAL_MAINNET_SIGNER_ONLY {
@@ -402,17 +428,55 @@ impl Controller {
                 p.value = r.txid;
                 p.caption = format!("Unsigned transaction ID · {}", harbor_net::BADGE);
                 p.section = "Selected inputs".into();
-                for input in &r.inputs {
+                if r.input_details.len() != r.inputs.len() {
+                    return Err(Invalid("Multisig input details are inconsistent."));
+                }
+                for (input, details) in r.inputs.iter().zip(&r.input_details) {
+                    if input.txid != details.txid
+                        || input.vout != details.vout
+                        || input.value != details.value
+                        || input.branch != details.branch
+                        || input.index != details.index
+                    {
+                        return Err(Invalid("Multisig input details are inconsistent."));
+                    }
                     p.row(
                         0,
                         I::Coins,
-                        self.money(input.value),
-                        format!("{}:{}", input.txid, input.vout),
+                        format!("Verified P2WSH input · {}", self.money(details.value)),
+                        format!(
+                            "Outpoint {}:{}\nPolicy path {}/{}\nSequence {}\nPrevout scriptPubKey ({} bytes, hex)\n{}",
+                            details.txid,
+                            details.vout,
+                            details.branch,
+                            details.index,
+                            details.sequence,
+                            details.script_pubkey.len(),
+                            hex::encode(&details.script_pubkey),
+                        ),
                         "",
                         0,
                     )
                 }
-                for out in &r.outputs {
+                for (index, out) in r.outputs.iter().enumerate() {
+                    if out.script_pubkey.first() == Some(&0x6a) {
+                        if out.value != 0 || out.change_index.is_some() {
+                            return Err(Invalid("Invalid OP_RETURN output in multisig PSBT."));
+                        }
+                        p.row(
+                            0,
+                            I::Block,
+                            format!("OP_RETURN output {}", index + 1),
+                            format!(
+                                "{} script bytes · public if mined\nComplete OP_RETURN script in hex\n{}",
+                                out.script_pubkey.len(),
+                                hex::encode(&out.script_pubkey),
+                            ),
+                            self.money(0),
+                            2,
+                        );
+                        continue;
+                    }
                     p.row(
                         0,
                         if out.change_index.is_some() {
@@ -543,7 +607,7 @@ impl Controller {
             (SharedHome,150)=>return Ok(self.load(Import::SharedDescriptor)),
             (SharedKeys,151)=>return Ok(Effect::Copy{value:self.shared.mine.clone()}),
             (SharedKeys,152)=>return Ok(Effect::Copy{value:self.shared.mine.split_once(']').ok_or(Invalid("Missing public key."))?.1.into()}),
-            (SharedKeys,153)=>return Ok(self.ask(ShareMember,"Add an independent signer","Enter a native multisig public key or a public account key with [fingerprint/path]. Never paste a private key or words.","long","")),
+            (SharedKeys,153)=>return Ok(self.ask(ShareMember,"Add an independent signer","Enter a native multisig public key, a public account key with [fingerprint/path], an unencrypted BSMS record, or encrypted BIP129 .dat hex. Encrypted records ask for their separately shared token. Never paste a private key or words.","long","")),
             (SharedKeys,154)=>return Ok(self.ask(ShareThreshold,"Signatures required","Choose 2 to 15 signers. Losing too many keys can make the coins permanently unavailable.","number",&self.shared.threshold.to_string())),
             (SharedKeys,n) if n>=1000=>{
                 let n=(n-1000) as usize;
@@ -610,16 +674,55 @@ impl Controller {
             ShareKey => self.setup_cosigner(self.session()?.public_cosigner(value)?),
             ShareDescriptor => self.shared_descriptor(v.as_bytes())?,
             ShareMember => {
-                if self.shared.members.len() >= 15 {
-                    return Err(Invalid("Up to 15 cosigners."));
+                if v.starts_with("BSMS 1.0\n") {
+                    let record = multisig::BsmsKeyRecord::parse(v)?;
+                    record.account()?;
+                    self.add_shared_member(record.key().to_owned())?;
+                } else if v.len() >= 96 && v.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    const MAX_BSMS_DAT_HEX: usize = (4096 + 32) * 2;
+                    if v.len() > MAX_BSMS_DAT_HEX {
+                        return Err(Invalid("Encrypted BSMS record is too large."));
+                    }
+                    if self.shared.members.len() >= 15 {
+                        return Err(Invalid("Up to 15 cosigners."));
+                    }
+                    self.shared.pending_bsms_dat = Some(Zeroizing::new(v.to_owned()));
+                    return Ok(self.ask_bsms_token(
+                        "Enter the token shared separately by this cosigner. Harbor will verify the record before adding its public key.",
+                    ));
+                } else {
+                    self.add_shared_member(v.to_owned())?;
                 }
-                multisig::validate_cosigner(v)?;
-                let mut candidate = self.shared.members.clone();
-                candidate.push(v.into());
-                if candidate.len() >= 2 {
-                    Policy::new(2, &candidate)?;
+            }
+            ShareBsmsToken => {
+                let Some(encoded) = self.shared.pending_bsms_dat.as_ref() else {
+                    return Err(Invalid("No encrypted BSMS record is waiting for a token."));
+                };
+                let token = match multisig::BsmsToken::parse_hex(v) {
+                    Ok(token) => token,
+                    Err(_) => {
+                        return Ok(self.ask_bsms_token(
+                            "Token format was not accepted. Enter the 16- or 32-character hexadecimal token shared by the cosigner.",
+                        ));
+                    }
+                };
+                let record = match multisig::BsmsKeyRecord::decrypt_dat(&token, encoded.as_str()) {
+                    Ok(record) => record,
+                    Err(_) => {
+                        return Ok(self.ask_bsms_token(
+                            "The token did not authenticate this record. Check it with the cosigner, then try again or cancel.",
+                        ));
+                    }
+                };
+                if record.account().is_err() {
+                    self.shared.pending_bsms_dat = None;
+                    return Err(Invalid(
+                        "This BSMS record contains a fixed key. Harbor requires an account public key for this policy.",
+                    ));
                 }
-                self.shared.members = candidate;
+                let member = record.key().to_owned();
+                self.shared.pending_bsms_dat = None;
+                self.add_shared_member(member)?;
             }
             ShareThreshold => {
                 self.shared.threshold = v

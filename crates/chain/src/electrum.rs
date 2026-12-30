@@ -17,6 +17,7 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
 const MAX_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HISTORY_ENTRIES: usize = 100_000;
 const MAX_NOTIFICATIONS_PER_CALL: usize = 1_000;
 const MAX_HEADERS_PER_CALL: u32 = 2_016;
@@ -45,6 +46,7 @@ pub struct ElectrumClient<S> {
     network: Network,
     network_checked: bool,
     negotiated_version: Option<(String, String)>,
+    received_bytes: u64,
 }
 
 impl<S: Read + Write> ElectrumClient<S> {
@@ -59,6 +61,7 @@ impl<S: Read + Write> ElectrumClient<S> {
             network,
             network_checked: false,
             negotiated_version: None,
+            received_bytes: 0,
         }
     }
 
@@ -79,6 +82,12 @@ impl<S: Read + Write> ElectrumClient<S> {
     pub fn network(&self) -> Network {
         self.network
     }
+
+    /// Number of response bytes consumed from this server connection.
+    pub fn received_bytes(&self) -> u64 {
+        self.received_bytes
+    }
+
     pub fn into_inner(self) -> S {
         self.reader.into_inner()
     }
@@ -412,8 +421,19 @@ impl<S: Read + Write> ElectrumClient<S> {
         self.reader.get_mut().write_all(&request)?;
         self.reader.get_mut().flush()?;
         let mut notifications = 0usize;
+        let mut response_bytes = 0usize;
         loop {
             let line = read_bounded_line(&mut self.reader, MAX_RPC_LINE_BYTES, deadline)?;
+            response_bytes = response_bytes
+                .checked_add(line.len())
+                .ok_or(Error::Overflow)?;
+            self.received_bytes = self
+                .received_bytes
+                .checked_add(u64::try_from(line.len()).map_err(|_| Error::Overflow)?)
+                .ok_or(Error::Overflow)?;
+            if response_bytes > MAX_RPC_RESPONSE_BYTES {
+                return Err(Error::InvalidData("Electrum response exceeds byte budget"));
+            }
             let message: Value = serde_json::from_slice(&line)?;
             let Some(response_id) = message.get("id") else {
                 notifications += 1;
@@ -701,5 +721,29 @@ mod tests {
                 "too many Electrum notifications during request"
             ))
         ));
+    }
+
+    #[test]
+    fn response_byte_budget_stops_large_notification_batches() {
+        let payload_len = MAX_RPC_LINE_BYTES - 40;
+        let notification = format!(
+            "{{\"method\":\"notice\",\"params\":\"{}\"}}\n",
+            "x".repeat(payload_len)
+        );
+        assert!(notification.len() <= MAX_RPC_LINE_BYTES);
+        let mut input = notification
+            .repeat(MAX_RPC_RESPONSE_BYTES / notification.len() + 1)
+            .into_bytes();
+        input.extend_from_slice(b"{\"id\":1,\"result\":[]}\n");
+        let stream = Fixture {
+            input: Cursor::new(input),
+            output: vec![],
+        };
+        let mut client = ElectrumClient::new(stream);
+        assert!(matches!(
+            client.request("fixture", json!([])),
+            Err(Error::InvalidData("Electrum response exceeds byte budget"))
+        ));
+        assert!(client.received_bytes() > MAX_RPC_RESPONSE_BYTES as u64);
     }
 }

@@ -1,5 +1,6 @@
 //! The single render thread owns Slint, the secret session and each review.
 use super::*;
+use std::sync::{Arc, atomic::AtomicI64};
 struct App {
     ui: View,
     model: Controller,
@@ -84,7 +85,7 @@ fn event(code: i32, x: f32, y: f32, mut data: Zeroizing<Vec<u8>>) -> (Effect, bo
                 Effect::None
             }
             15 => {
-                app.model.biometric_state(x > 0.0);
+                app.model.biometric_state(&data, x > 0.0);
                 Effect::None
             }
             16 => {
@@ -153,6 +154,13 @@ pub(super) fn init(e: &mut JNIEnv<'_>, a: &JObject<'_>, path: PathBuf) -> JR<()>
 }
 pub(super) fn take_output() -> Zeroizing<Vec<u8>> {
     with(|app| app.model.take_output())
+}
+pub(super) fn begin_biometric(op: &str, request: Option<i64>) -> Option<(i64, Arc<AtomicI64>)> {
+    with(|app| {
+        app.model
+            .begin_biometric(op, request)
+            .map(|request_id| (request_id, app.model.biometric_start_reservation()))
+    })
 }
 pub(super) fn wait(e: &mut JNIEnv<'_>, a: &JObject<'_>, busy: bool) -> JR<()> {
     flag(e, a, "waiting", busy)?;
@@ -225,7 +233,11 @@ fn apply(e: &mut JNIEnv<'_>, a: &JObject<'_>, effect: Effect) -> JR<()> {
             field,
             initial,
             biometric,
-        } => dialogs::input(e, a, &title, &detail, &field, &initial, biometric),
+            biometric_request,
+        } => {
+            ensure(biometric == biometric_request.is_some())?;
+            dialogs::input(e, a, &title, &detail, &field, &initial, biometric_request)
+        }
         Effect::Copy { value } => dialogs::copy(e, a, &value),
         Effect::Save { name } => dialogs::pick(e, a, Some(&name), 0),
         Effect::Load { max } => dialogs::pick(e, a, None, max),
@@ -256,7 +268,9 @@ fn apply(e: &mut JNIEnv<'_>, a: &JObject<'_>, effect: Effect) -> JR<()> {
         ),
         Effect::Scan { seen } => camera::scan(e, a, seen),
         Effect::Biometric { op } if op == "coins" => dialogs::coins(e, a),
-        Effect::Biometric { op } => biometry::begin(e, a, op),
+        Effect::Biometric { op } if op == "disable" => biometry::begin(e, a, op, None),
+        Effect::Biometric { .. } => Err(invalid()),
+        Effect::BiometricRequest { op, request_id } => biometry::begin(e, a, op, Some(request_id)),
     }
 }
 

@@ -1,0 +1,45 @@
+accepted = [
+  "0BSD",
+  "Apache-2.0",
+  "BSD-1-Clause",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "BlueOak-1.0.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "LGPL-2.1-or-later",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+
+# Harbor selects Slint's royalty-free terms for these dependencies. The full
+# license text is bundled beside the generated report and linked from about.hbs.
+[i-slint-backend-selector]
+accepted = ["LicenseRef-Slint-Royalty-free-2.0"]
+
+[i-slint-common]
+accepted = ["LicenseRef-Slint-Royalty-free-2.0"]
+
+[i-slint-compiler]
+accepted = ["LicenseRef-Slint-Royalty-free-2.0"]
+
+[i-slint-core]
+accepted = ["LicenseRef-Slint-Royalty-free-2.0"]
+
+[i-slint-core-macros]
+accepted = ["LicenseRef-Slint-Royalty-free-2.0"]
+
+[i-slint-renderer-software]
+accepted = ["LicenseRef-Slint-Royalty-free-2.0"]
+
+[slint]
+accepted = ["LicenseRef-Slint-Royalty-free-2.0"]
+
+[slint-macros]
+accepted = ["LicenseRef-Slint-Royalty-free-2.0"]

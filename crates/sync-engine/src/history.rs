@@ -108,6 +108,7 @@ pub struct History {
     pub chain: HeaderChain,
     pub checkpoint: Option<bootstrap::Checkpoint>,
     pub dir: PathBuf,
+    persisted_base: u32,
     persisted_bytes: u64,
     persistence_poisoned: bool,
 }
@@ -152,8 +153,16 @@ impl History {
             dir
         };
         std::fs::create_dir_all(&dir)?;
-        let persisted_base = checkpoint.as_ref().map_or(0, |cp| cp.height());
-        recover_reorg(&dir, persisted_base)?;
+        let checkpoint_base = checkpoint.as_ref().map_or(0, |cp| cp.height());
+        // The header file starts after the trusted checkpoint for normal
+        // replay, but accumulator mode stores genesis through the tip to
+        // validate birth-height and sequence-lock context after restart.
+        let persisted_base = if proofs {
+            chain.base_height()
+        } else {
+            checkpoint_base
+        };
+        recover_reorg(&dir, checkpoint_base)?;
         let path = dir.join("headers.bin");
         let mut persisted_bytes = 0;
         if path.try_exists()? {
@@ -216,6 +225,7 @@ impl History {
             chain,
             dir,
             checkpoint,
+            persisted_base,
             persisted_bytes,
             persistence_poisoned: false,
         })
@@ -333,12 +343,11 @@ impl History {
             .checkpoint
             .as_ref()
             .map_or(0, |checkpoint| checkpoint.height());
-        // Accumulator mode keeps a genesis-based header chain so it can
-        // validate coinbase birth heights and sequence-lock history. Its
-        // checkpoint still constrains reorgs, but cannot be used as the
-        // on-disk header file base: that file must include genesis through
-        // the active tip so History::load can replay it after restart.
-        let persisted_base = self.chain.base_height();
+        // Keep the selected checkpoint as the reorg floor while writing from
+        // the actual on-disk history base. Accumulator mode stores genesis
+        // through the tip; checkpoint-backed Blocks/Filters history stores
+        // only headers after the checkpoint tip.
+        let persisted_base = self.persisted_base;
         if candidate.tip().height <= checkpoint_base
             || self
                 .chain
@@ -428,7 +437,7 @@ impl History {
         // Once the durable marker exists, a failed rename is completed by
         // `recover_reorg` on the next open. Do not publish the in-memory chain
         // unless both canonical files and the directory entry are durable.
-        if let Err(error) = recover_reorg(&self.dir, persisted_base) {
+        if let Err(error) = recover_reorg(&self.dir, checkpoint_base) {
             self.persistence_poisoned = true;
             return Err(error);
         }
@@ -784,6 +793,77 @@ mod reorg_tests {
             .fork_from_common_ancestor(checkpoint.height(), &[], time() + 7200)
             .unwrap();
         let new_suffix = mine_suffix(&mut new_builder, 4, 81);
+        let candidate = history
+            .chain
+            .fork_from_common_ancestor(checkpoint.height(), &new_suffix, time() + 7200)
+            .unwrap();
+        assert!(candidate.tip().chainwork > history.chain.tip().chainwork);
+        assert_ne!(candidate.tip().hash, old_tip);
+        let new_tip = candidate.tip().hash;
+
+        assert!(history.replace_branch(candidate, None).unwrap());
+        drop(history);
+
+        let reopened = History::load(root.path(), &plan).unwrap();
+        assert_eq!(reopened.height(), checkpoint.height() + 4);
+        assert_eq!(reopened.chain.tip().hash, new_tip);
+        assert_eq!(
+            reopened.hash(checkpoint.height()).unwrap(),
+            checkpoint.tip()
+        );
+    }
+
+    #[test]
+    fn blocks_checkpoint_reorg_reopens_only_post_checkpoint_headers() {
+        let root = tempfile::tempdir().unwrap();
+        let signer = SigningKey::from_slice(&[47; 32]).unwrap();
+        let mut checkpoint_chain = HeaderChain::for_network(Network::Regtest).unwrap();
+        // Move past the first retarget boundary so the trusted context starts
+        // above genesis and a checkpoint-base mix-up is observable on reload.
+        let _checkpoint_headers = mine_suffix(&mut checkpoint_chain, 2030, 17);
+        let issued = time();
+        let bytes = bootstrap::issue(
+            &signer,
+            &checkpoint_chain,
+            &bootstrap::Commitments::default(),
+            issued,
+        )
+        .unwrap();
+        let checkpoint = bootstrap::verify(&bytes, signer.verifying_key(), issued, None).unwrap();
+        let checkpoint_tip = Anchor {
+            height: checkpoint.height(),
+            hash: checkpoint.tip().to_string(),
+        };
+        let trust = wallet_state::Track {
+            key: bootstrap::public(signer.verifying_key()),
+            base: checkpoint_tip.clone(),
+            accepted_id: checkpoint.id(),
+            includes_coins: false,
+        };
+        std::fs::write(
+            root.path()
+                .join(format!("{}.hbr", hex::encode(checkpoint.id()))),
+            bytes,
+        )
+        .unwrap();
+        let mut plan = watch();
+        plan.source = Source::Blocks;
+        plan.trust = Some(trust);
+        plan.after = checkpoint_tip.clone();
+
+        let mut history = History::load(root.path(), &plan).unwrap();
+        assert!(history.chain.base_height() > 0);
+        assert_eq!(history.height(), checkpoint.height());
+
+        let mut old_builder = history.chain.clone();
+        let old_suffix = mine_suffix(&mut old_builder, 3, 43);
+        history.extend(&old_suffix).unwrap();
+        let old_tip = history.chain.tip().hash;
+        let mut new_builder = history
+            .chain
+            .fork_from_common_ancestor(checkpoint.height(), &[], time() + 7200)
+            .unwrap();
+        let new_suffix = mine_suffix(&mut new_builder, 4, 83);
         let candidate = history
             .chain
             .fork_from_common_ancestor(checkpoint.height(), &new_suffix, time() + 7200)

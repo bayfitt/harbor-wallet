@@ -1124,4 +1124,607 @@ mod tests {
         assert_eq!(status.next_height, 2);
         assert_eq!(status.receipt_count, 0);
     }
+
+    #[cfg(feature = "regtest")]
+    struct RegtestPrevout {
+        outpoint: chain::OutPoint,
+        coin: chain::Coin,
+    }
+
+    #[cfg(feature = "regtest")]
+    impl chain::UtxoLookup for RegtestPrevout {
+        fn get_coin(&self, outpoint: &chain::OutPoint) -> chain::Result<Option<chain::Coin>> {
+            Ok((outpoint == &self.outpoint).then(|| self.coin.clone()))
+        }
+    }
+
+    #[cfg(feature = "regtest")]
+    fn regtest_block_spending_one_p2wpkh_prevout(
+        spend_raw: &[u8],
+        outpoint: chain::OutPoint,
+        script_pubkey: Vec<u8>,
+        value_sats: u64,
+    ) -> (
+        chain::Block,
+        chain::headers::HeaderChain,
+        Anchor,
+        RegtestPrevout,
+    ) {
+        use chain::headers::{BlockHeader, HeaderChain};
+        use chain::{Hash256, Network, Transaction, block::compute_merkle_root};
+
+        let spend = Transaction::parse_with_limit(spend_raw, chain::block::MAX_BLOCK_BYTES)
+            .expect("signed Regtest transaction parses");
+        assert_eq!(spend.inputs.len(), 1);
+        assert_eq!(spend.inputs[0].previous_output, outpoint);
+        assert!(spend.has_witness());
+
+        // Build a height-one Regtest coinbase with the BIP141 witness reserve and commitment.
+        let witness_root =
+            compute_merkle_root(&[Hash256::ZERO, spend.wtxid.0]).expect("witness merkle root");
+        let mut commitment_preimage = Vec::with_capacity(64);
+        commitment_preimage.extend_from_slice(&witness_root.0);
+        commitment_preimage.extend_from_slice(&[0; 32]);
+        let commitment = chain::sha256d(&commitment_preimage);
+
+        let mut coinbase = Vec::new();
+        coinbase.extend_from_slice(&1i32.to_le_bytes());
+        coinbase.extend_from_slice(&[0, 1]); // SegWit marker and flag.
+        coinbase.push(1); // One coinbase input.
+        coinbase.extend_from_slice(&[0; 32]);
+        coinbase.extend_from_slice(&u32::MAX.to_le_bytes());
+        coinbase.extend_from_slice(&[2, 0x51, 0x51]); // OP_1 height plus a valid extra opcode.
+        coinbase.extend_from_slice(&u32::MAX.to_le_bytes());
+        coinbase.push(1); // One subsidy output.
+        coinbase.extend_from_slice(&(50 * 100_000_000u64).to_le_bytes());
+        coinbase.push(38); // OP_RETURN PUSH36 aa21a9ed <commitment>.
+        coinbase.extend_from_slice(&[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]);
+        coinbase.extend_from_slice(&commitment.0);
+        coinbase.extend_from_slice(&[1, 32]); // One 32-byte witness reserve.
+        coinbase.extend_from_slice(&[0; 32]);
+        coinbase.extend_from_slice(&0u32.to_le_bytes());
+        let coinbase_tx = Transaction::parse_with_limit(&coinbase, chain::block::MAX_BLOCK_BYTES)
+            .expect("Regtest coinbase parses");
+
+        let merkle_root = compute_merkle_root(&[coinbase_tx.txid.0, spend.txid.0])
+            .expect("transaction merkle root");
+        let mut headers = HeaderChain::for_network(Network::Regtest).unwrap();
+        let genesis = BlockHeader::for_network(Network::Regtest);
+        let block_time = genesis.time + 600;
+        let mut header_bytes = Vec::with_capacity(80);
+        header_bytes.extend_from_slice(&4i32.to_le_bytes());
+        header_bytes.extend_from_slice(&headers.tip().hash.0);
+        header_bytes.extend_from_slice(&merkle_root.0);
+        header_bytes.extend_from_slice(&block_time.to_le_bytes());
+        header_bytes.extend_from_slice(&genesis.bits.to_le_bytes());
+        header_bytes.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut mined = None;
+        for nonce in 0..=u32::MAX {
+            header_bytes[76..80].copy_from_slice(&nonce.to_le_bytes());
+            let header = BlockHeader::parse(&header_bytes).expect("80-byte Regtest header");
+            if header.has_valid_proof_of_work_for(Network::Regtest) {
+                mined = Some(header);
+                break;
+            }
+        }
+        let header = mined.expect("Regtest proof of work found");
+        headers
+            .append(header, u64::from(block_time) + 2 * 60 * 60)
+            .expect("Regtest header connects to genesis");
+
+        let mut raw_block = header_bytes;
+        raw_block.push(2); // Coinbase plus one signed spend.
+        raw_block.extend_from_slice(&coinbase);
+        raw_block.extend_from_slice(spend_raw);
+        let block = chain::Block::parse(&raw_block).expect("Regtest block merkle root matches");
+        let anchor = Anchor {
+            height: 1,
+            hash: block.hash().to_string(),
+        };
+        (
+            block,
+            headers,
+            anchor,
+            RegtestPrevout {
+                outpoint,
+                coin: chain::Coin {
+                    value_sats,
+                    script_pubkey,
+                    creation_height: 0,
+                    is_coinbase: false,
+                },
+            },
+        )
+    }
+
+    #[cfg(feature = "regtest")]
+    fn append_regtest_coinbase_only_block(
+        headers: &mut chain::headers::HeaderChain,
+    ) -> chain::Block {
+        use chain::headers::BlockHeader;
+
+        let height = headers.tip().height + 1;
+        assert!((1..=16).contains(&height));
+        let mut coinbase = Vec::new();
+        coinbase.extend_from_slice(&1i32.to_le_bytes());
+        coinbase.push(1); // One legacy coinbase input.
+        coinbase.extend_from_slice(&[0; 32]);
+        coinbase.extend_from_slice(&u32::MAX.to_le_bytes());
+        coinbase.extend_from_slice(&[2, (0x50 + height) as u8, 0x51]);
+        coinbase.extend_from_slice(&u32::MAX.to_le_bytes());
+        coinbase.push(1); // One subsidy output.
+        coinbase.extend_from_slice(&(50 * 100_000_000u64).to_le_bytes());
+        coinbase.extend_from_slice(&[1, 0x51]); // OP_TRUE output script.
+        coinbase.extend_from_slice(&0u32.to_le_bytes());
+        let coinbase_tx =
+            chain::Transaction::parse_with_limit(&coinbase, chain::block::MAX_BLOCK_BYTES)
+                .expect("coinbase-only Regtest transaction parses");
+        let merkle_root = chain::block::compute_merkle_root(&[coinbase_tx.txid.0])
+            .expect("coinbase-only merkle root");
+
+        let previous = headers.tip().hash;
+        let time = headers.tip().header.time + 600;
+        let bits = headers.tip().header.bits;
+        let mut bytes = Vec::with_capacity(80);
+        bytes.extend_from_slice(&4i32.to_le_bytes());
+        bytes.extend_from_slice(&previous.0);
+        bytes.extend_from_slice(&merkle_root.0);
+        bytes.extend_from_slice(&time.to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+
+        for nonce in 0..=u32::MAX {
+            bytes[76..80].copy_from_slice(&nonce.to_le_bytes());
+            let header = BlockHeader::parse(&bytes).expect("80-byte Regtest coinbase header");
+            if header.has_valid_proof_of_work_for(headers.network()) {
+                headers
+                    .append(header, u64::from(time) + 2 * 60 * 60)
+                    .expect("coinbase-only Regtest block header connects to chain");
+                let mut raw_block = bytes;
+                raw_block.push(1); // One coinbase transaction.
+                raw_block.extend_from_slice(&coinbase);
+                return chain::Block::parse(&raw_block)
+                    .expect("coinbase-only Regtest block parses");
+            }
+        }
+        panic!("Regtest proof of work found for coinbase-only block");
+    }
+
+    #[cfg(feature = "regtest")]
+    fn accept_verified_bip352_block(
+        session: &mut Session,
+        verified: &wallet_state::private_worker::VerifiedSilentPaymentBlock,
+    ) {
+        accept_verified_bip352_blocks(session, &[verified]);
+    }
+
+    #[cfg(feature = "regtest")]
+    fn accept_verified_bip352_blocks(
+        session: &mut Session,
+        verified: &[&wallet_state::private_worker::VerifiedSilentPaymentBlock],
+    ) {
+        use wallet_state::inbox::{HistoricalBip352Envelope, ScanEnvelope, seal_for_watch};
+        use wallet_state::ledger::{Bip352ScanBlock, Bip352TaprootOutput, Bip352Tweak};
+
+        assert!(!verified.is_empty());
+        let status = session.bip352_receive_scan_status().unwrap();
+        let book = session.book();
+        let anchor = verified[0].wallet_anchor().clone();
+        assert!(
+            verified
+                .iter()
+                .all(|block| block.wallet_anchor() == &anchor)
+        );
+        let first_height = status.next_height;
+        let last_height = first_height
+            .checked_add(u32::try_from(verified.len() - 1).unwrap())
+            .unwrap();
+        let batch = Batch {
+            window: book.window(),
+            generation: book.generation,
+            sequence: book.sequence,
+            after: anchor.clone(),
+            end: anchor.clone(),
+            reported_tip: anchor.height,
+            time: sync_engine::time(),
+            source: Source::Blocks,
+            caught_up: false,
+            events: Vec::new(),
+            replace: false,
+            reorg: None,
+        };
+        let blocks = verified
+            .iter()
+            .map(|verified| Bip352ScanBlock {
+                height: verified.height(),
+                block_hash: verified.block_hash().to_owned(),
+                tweaks: verified
+                    .tweaks()
+                    .iter()
+                    .map(|tweak| Bip352Tweak {
+                        txid: tweak.txid().to_owned(),
+                        aggregate_input: tweak.tweak_data().as_bytes().to_vec(),
+                        outputs: tweak
+                            .taproot_outputs()
+                            .iter()
+                            .map(|output| Bip352TaprootOutput {
+                                vout: output.vout(),
+                                value_sats: output.value_sats(),
+                                xonly_pubkey: *output.xonly_pubkey(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                spent: Vec::new(),
+            })
+            .collect();
+        let envelope = ScanEnvelope {
+            batch,
+            bip352_blocks: blocks,
+            historical_bip352: Some(HistoricalBip352Envelope {
+                scan_id: status.scan_id,
+                generation: book.generation,
+                sequence: book.sequence,
+                anchor,
+                first_height,
+                last_height,
+            }),
+        };
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        let wire = seal_for_watch(&session.watch().unwrap(), &bytes).unwrap();
+        session.accept(&wire).unwrap();
+    }
+
+    #[cfg(feature = "regtest")]
+    #[test]
+    fn private_scan_records_restores_rescans_and_spends_validated_silent_payment() {
+        use private_payments::{
+            InputKind, PaymentRequest, SenderInput, create_silent_payment_outputs,
+        };
+
+        let sender = wallet_keys::restore_mnemonic(TEST_WORDS, "").unwrap();
+        let receiver_words =
+            "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        let utxo_txid = "42".repeat(32);
+        let utxo = wallet_keys::Utxo::new(utxo_txid.clone(), 0, 100_000, 0, 0);
+        let mut derivation = sender.account().derivation_path().to_vec();
+        derivation.extend([0, 0]);
+        let sender_key = sender.derive_secret_path(&derivation).unwrap();
+        let txid_wire = chain::Txid::from_display_hex(&utxo_txid).unwrap();
+        let mut sender_outpoint = [0; 36];
+        sender_outpoint[..32].copy_from_slice(txid_wire.0.as_wire_bytes());
+        sender_outpoint[32..].copy_from_slice(&0u32.to_le_bytes());
+
+        let root = tempfile::tempdir().unwrap();
+        let mut receiver = Session::create(
+            root.path(),
+            Creation::Software {
+                words: receiver_words,
+                passphrase: "",
+            },
+            TEST_PASSWORD,
+        )
+        .unwrap();
+        let reserved = receiver
+            .bip352_reserve_receive_address(TEST_PASSWORD, 0)
+            .unwrap();
+        let recipient: private_payments::SilentPaymentAddress = reserved.address.parse().unwrap();
+        let output = create_silent_payment_outputs(
+            vec![SenderInput::new(
+                sender_outpoint,
+                InputKind::P2wpkh,
+                sender_key,
+            )],
+            &[PaymentRequest::new(recipient.clone(), 50_000)],
+        )
+        .unwrap();
+        let script = recipient.taproot_script_pubkey(output[0].xonly_pubkey);
+        let payment_address = wallet_keys::script_pubkey_to_address(&script).unwrap();
+        let mut psbt = wallet_keys::create_psbt(
+            &sender,
+            &[utxo],
+            &[wallet_keys::Payment::new(payment_address, 50_000)],
+            1,
+            0,
+        )
+        .unwrap();
+        let review = wallet_keys::review_psbt_with_account(&psbt, sender.account()).unwrap();
+        let approval = wallet_keys::approve_review(&review, true).unwrap();
+        wallet_keys::sign_psbt(&sender, &mut psbt, &approval).unwrap();
+        let spend_raw = wallet_keys::extract_signed_transaction(&psbt).unwrap();
+        let spend = chain::Transaction::parse(&spend_raw).unwrap();
+        let prevout_script = sender.account().script_pubkey(0, 0).unwrap();
+
+        let (block, headers, anchor, prevout) = regtest_block_spending_one_p2wpkh_prevout(
+            &spend_raw,
+            spend.inputs[0].previous_output,
+            prevout_script,
+            100_000,
+        );
+        let verified = wallet_state::private_worker::verified_silent_payment_block(
+            &block, 1, &headers, &prevout, &anchor,
+        )
+        .expect("the signed payment block passes active Regtest consensus validation");
+        assert_eq!(verified.tweaks().len(), 1);
+        assert_eq!(verified.tweaks()[0].txid(), spend.txid.to_string());
+
+        receiver
+            .edit(|book| {
+                book.source = Source::Blocks;
+                book.birthday = 1;
+                book.at = anchor.clone();
+                book.reported_tip = 1;
+                book.last_sync = sync_engine::time();
+                book.caught_up = true;
+                Ok(())
+            })
+            .unwrap();
+        receiver
+            .bip352_start_historical_receive_scan(TEST_PASSWORD, 0, 1, 1)
+            .unwrap();
+        accept_verified_bip352_block(&mut receiver, &verified);
+        assert_eq!(receiver.bip352_receive_receipts().len(), 1);
+        let receipt = &receiver.bip352_receive_receipts()[0];
+        assert_eq!(receipt.txid(), spend.txid.to_string());
+        let expected_vout = verified.tweaks()[0]
+            .taproot_outputs()
+            .iter()
+            .find(|candidate| {
+                candidate.value_sats() == 50_000
+                    && candidate.xonly_pubkey() == &output[0].xonly_pubkey
+            })
+            .expect("verified block contains the requested silent-payment output")
+            .vout();
+        assert_eq!(receipt.vout(), expected_vout);
+        assert_eq!(receipt.value_sats(), 50_000);
+        let received_vout = receipt.vout();
+        assert_eq!(receiver.book().balance().unwrap(), 50_000);
+        assert!(receiver.bip352_receive_scan_status().unwrap().complete);
+
+        drop(receiver);
+        let mut restored = Session::open(root.path(), TEST_PASSWORD).unwrap();
+        assert_eq!(restored.bip352_receive_receipts().len(), 1);
+        restored
+            .bip352_start_historical_receive_scan(TEST_PASSWORD, 0, 1, 1)
+            .unwrap();
+        accept_verified_bip352_block(&mut restored, &verified);
+        assert_eq!(restored.bip352_receive_receipts().len(), 1);
+        assert_eq!(restored.book().balance().unwrap(), 50_000);
+        restored
+            .bip352_resume_receive_scan(TEST_PASSWORD, 0)
+            .unwrap();
+
+        let destination = sender.account().address(0, 1).unwrap();
+        let outpoint = format!("{}:{received_vout}", spend.txid);
+        let prepared = restored
+            .bip352_prepare_received_spend(
+                &[outpoint],
+                &[wallet_keys::Payment::new(destination, 10_000)],
+                1,
+                0,
+                sync_engine::time(),
+            )
+            .unwrap();
+        let reviewed = Session::draft_id(&prepared.psbt).unwrap();
+        let signed = restored
+            .bip352_sign_received_spend(
+                &prepared.psbt,
+                reviewed,
+                TEST_PASSWORD,
+                sync_engine::time(),
+            )
+            .unwrap();
+        wallet_keys::verify_psbt_signatures(&signed).unwrap();
+        assert!(signed.is_finalized());
+    }
+
+    #[cfg(feature = "regtest")]
+    #[test]
+    fn private_scan_reorg_rolls_back_old_receipt_and_credits_replacement_block() {
+        use private_payments::{
+            InputKind, PaymentRequest, SenderInput, create_silent_payment_outputs,
+        };
+
+        let sender = wallet_keys::restore_mnemonic(TEST_WORDS, "").unwrap();
+        let receiver_words =
+            "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        let root = tempfile::tempdir().unwrap();
+        let mut receiver = Session::create(
+            root.path(),
+            Creation::Software {
+                words: receiver_words,
+                passphrase: "",
+            },
+            TEST_PASSWORD,
+        )
+        .unwrap();
+        let reserved = receiver
+            .bip352_reserve_receive_address(TEST_PASSWORD, 0)
+            .unwrap();
+        let recipient: private_payments::SilentPaymentAddress = reserved.address.parse().unwrap();
+
+        let utxo_txid = "42".repeat(32);
+        let mut derivation = sender.account().derivation_path().to_vec();
+        derivation.extend([0, 0]);
+        let txid_wire = chain::Txid::from_display_hex(&utxo_txid).unwrap();
+        let mut sender_outpoint = [0; 36];
+        sender_outpoint[..32].copy_from_slice(txid_wire.0.as_wire_bytes());
+        sender_outpoint[32..].copy_from_slice(&0u32.to_le_bytes());
+        let sign_payment = |amount_sats| {
+            let sender_key = sender.derive_secret_path(&derivation).unwrap();
+            let output = create_silent_payment_outputs(
+                vec![SenderInput::new(
+                    sender_outpoint,
+                    InputKind::P2wpkh,
+                    sender_key,
+                )],
+                &[PaymentRequest::new(recipient.clone(), amount_sats)],
+            )
+            .unwrap();
+            let script = recipient.taproot_script_pubkey(output[0].xonly_pubkey);
+            let address = wallet_keys::script_pubkey_to_address(&script).unwrap();
+            let utxo = wallet_keys::Utxo::new(utxo_txid.clone(), 0, 100_000, 0, 0);
+            let mut psbt = wallet_keys::create_psbt(
+                &sender,
+                &[utxo],
+                &[wallet_keys::Payment::new(address, amount_sats)],
+                1,
+                0,
+            )
+            .unwrap();
+            let review = wallet_keys::review_psbt_with_account(&psbt, sender.account()).unwrap();
+            let approval = wallet_keys::approve_review(&review, true).unwrap();
+            wallet_keys::sign_psbt(&sender, &mut psbt, &approval).unwrap();
+            wallet_keys::extract_signed_transaction(&psbt).unwrap()
+        };
+
+        let original_spend_raw = sign_payment(50_000);
+        let original_spend = chain::Transaction::parse(&original_spend_raw).unwrap();
+        let prevout_script = sender.account().script_pubkey(0, 0).unwrap();
+        let (original_block, original_headers, original_anchor, original_prevout) =
+            regtest_block_spending_one_p2wpkh_prevout(
+                &original_spend_raw,
+                original_spend.inputs[0].previous_output,
+                prevout_script.clone(),
+                100_000,
+            );
+        let original_verified = wallet_state::private_worker::verified_silent_payment_block(
+            &original_block,
+            1,
+            &original_headers,
+            &original_prevout,
+            &original_anchor,
+        )
+        .expect("original signed payment is consensus-validated on Regtest");
+
+        receiver
+            .edit(|book| {
+                book.source = Source::Blocks;
+                book.birthday = 1;
+                book.at = original_anchor.clone();
+                book.reported_tip = original_anchor.height;
+                book.last_sync = sync_engine::time();
+                book.caught_up = true;
+                Ok(())
+            })
+            .unwrap();
+        receiver
+            .bip352_start_historical_receive_scan(TEST_PASSWORD, 0, 1, 1)
+            .unwrap();
+        accept_verified_bip352_block(&mut receiver, &original_verified);
+        assert_eq!(receiver.bip352_receive_receipts().len(), 1);
+        assert_eq!(
+            receiver.bip352_receive_receipts()[0].txid(),
+            original_spend.txid.to_string()
+        );
+        assert_eq!(
+            receiver.bip352_receive_receipts()[0].state(),
+            wallet_state::ledger::private::Bip352ReceiptState::Verified
+        );
+        assert_eq!(receiver.bip352_receive_receipts()[0].value_sats(), 50_000);
+        assert_eq!(receiver.book().balance().unwrap(), 50_000);
+
+        let replacement_spend_raw = sign_payment(40_000);
+        let replacement_spend = chain::Transaction::parse(&replacement_spend_raw).unwrap();
+        assert_ne!(replacement_spend.txid, original_spend.txid);
+        let (replacement_block, mut replacement_candidate, _, replacement_prevout) =
+            regtest_block_spending_one_p2wpkh_prevout(
+                &replacement_spend_raw,
+                replacement_spend.inputs[0].previous_output,
+                prevout_script,
+                100_000,
+            );
+        let empty_block = append_regtest_coinbase_only_block(&mut replacement_candidate);
+        let replacement_anchor = Anchor {
+            height: replacement_candidate.tip().height,
+            hash: replacement_candidate.tip().hash.to_string(),
+        };
+        let mut selected_headers = original_headers.clone();
+        assert!(
+            selected_headers
+                .adopt_if_more_work(replacement_candidate)
+                .unwrap()
+        );
+        let replacement_verified = wallet_state::private_worker::verified_silent_payment_block(
+            &replacement_block,
+            1,
+            &selected_headers,
+            &replacement_prevout,
+            &replacement_anchor,
+        )
+        .expect("replacement payment block is bound to the selected higher-work branch");
+        let empty_verified = wallet_state::private_worker::verified_silent_payment_block(
+            &empty_block,
+            2,
+            &selected_headers,
+            &replacement_prevout,
+            &replacement_anchor,
+        )
+        .expect("replacement branch's empty height-two block is consensus-validated");
+        assert!(empty_verified.tweaks().is_empty());
+
+        let old_anchor = receiver.book().at.clone();
+        let book = receiver.book();
+        let reorg = Batch {
+            window: book.window(),
+            generation: book.generation,
+            sequence: book.sequence,
+            after: old_anchor.clone(),
+            end: replacement_anchor.clone(),
+            reported_tip: replacement_anchor.height,
+            time: sync_engine::time(),
+            source: Source::Blocks,
+            caught_up: true,
+            events: Vec::new(),
+            replace: true,
+            reorg: Some(wallet_state::ledger::ReorgTransition {
+                fork: Anchor::genesis(),
+                old_tip: old_anchor,
+                existing_at_fork: std::collections::BTreeSet::new(),
+            }),
+        };
+        let reorg_envelope = ScanEnvelope {
+            batch: reorg,
+            bip352_blocks: Vec::new(),
+            historical_bip352: None,
+        };
+        let wire = seal_for_watch(
+            &receiver.watch().unwrap(),
+            &serde_json::to_vec(&reorg_envelope).unwrap(),
+        )
+        .unwrap();
+        receiver.accept(&wire).unwrap();
+        assert_eq!(receiver.book().at, replacement_anchor);
+        assert!(receiver.bip352_receive_receipts().is_empty());
+        assert_eq!(receiver.book().balance().unwrap(), 0);
+        let rewound = receiver.bip352_receive_scan_status().unwrap();
+        assert_eq!(rewound.next_height, 1);
+        assert!(!rewound.complete);
+
+        accept_verified_bip352_block(&mut receiver, &replacement_verified);
+        assert_eq!(receiver.bip352_receive_receipts().len(), 1);
+        let replacement_receipt = &receiver.bip352_receive_receipts()[0];
+        assert_eq!(
+            replacement_receipt.txid(),
+            replacement_spend.txid.to_string()
+        );
+        assert_eq!(replacement_receipt.value_sats(), 40_000);
+        assert_eq!(
+            replacement_receipt.block_hash(),
+            replacement_block.hash().to_string()
+        );
+        assert!(receiver.bip352_receive_scan_status().unwrap().complete);
+        assert_eq!(receiver.book().balance().unwrap(), 0);
+
+        receiver
+            .bip352_start_historical_receive_scan(TEST_PASSWORD, 0, 1, 2)
+            .unwrap();
+        assert_eq!(receiver.book().balance().unwrap(), 0);
+        accept_verified_bip352_blocks(&mut receiver, &[&replacement_verified, &empty_verified]);
+        assert_eq!(receiver.bip352_receive_receipts().len(), 1);
+        assert_eq!(receiver.bip352_receive_receipts()[0].value_sats(), 40_000);
+        assert_eq!(receiver.book().balance().unwrap(), 40_000);
+        assert!(receiver.bip352_receive_scan_status().unwrap().complete);
+    }
 }

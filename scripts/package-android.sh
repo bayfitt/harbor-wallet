@@ -10,7 +10,7 @@ out=$(realpath "$out")
 work=$(mktemp -d "${TMPDIR:-/tmp}/harbor-apk.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work"/{dex,apk}
-profile="${NETWORK:-testnet4}"
+profile="${NETWORK:-unified}"
 launcher=org.harbor.testnet.Main
 case "$profile" in
     unified)
@@ -48,6 +48,15 @@ unzip -qq "$work/base.apk" -d "$work/apk"
 cp "$work/dex/"*.dex "$work/apk/"
 install -Dm0644 crates/view/art/LICENSE "$work/apk/assets/licenses/fruit-icon-language.txt"
 install -Dm0644 crates/view/assets/Lato.COPYRIGHT "$work/apk/assets/licenses/lato-ofl-1.1.txt"
+install -Dm0644 LICENSE "$work/apk/assets/licenses/harbor-mit.txt"
+install -Dm0644 ports/headscale_mini/LICENSE "$work/apk/assets/licenses/headscale-mini-mit.txt"
+install -Dm0644 docs/third-party-licenses.html "$work/apk/assets/licenses/third-party-licenses.html"
+install -Dm0644 docs/LicenseRef-Slint-Royalty-free-2.0.md \
+    "$work/apk/assets/licenses/LicenseRef-Slint-Royalty-free-2.0.md"
+cmp -s ports/headscale_mini/LICENSE "$work/apk/assets/licenses/headscale-mini-mit.txt" || {
+    echo 'Headscale Mini MIT notice was not copied byte-for-byte' >&2
+    exit 2
+}
 count=0
 stage_lib() {
     local arch="$1" so="$2" filename="$3" genesis="$4"
@@ -110,6 +119,16 @@ grep -F "package: name='$expected_package' versionCode='$expected_version_code' 
 grep -F "launchable-activity: name='$launcher'" "$work/manifest.txt" > /dev/null
 unzip -Z -1 "$work/unsigned.apk" | grep -Fx 'assets/licenses/lato-ofl-1.1.txt' > /dev/null
 unzip -Z -1 "$work/unsigned.apk" | grep -Fx 'assets/licenses/fruit-icon-language.txt' > /dev/null
+unzip -Z -1 "$work/unsigned.apk" | grep -Fx 'assets/licenses/harbor-mit.txt' > /dev/null
+unzip -Z -1 "$work/unsigned.apk" | grep -Fx 'assets/licenses/headscale-mini-mit.txt' > /dev/null
+unzip -p "$work/unsigned.apk" assets/licenses/headscale-mini-mit.txt | \
+    cmp -s - ports/headscale_mini/LICENSE || {
+    echo 'APK Headscale Mini MIT notice differs from the source notice' >&2
+    exit 2
+}
+unzip -Z -1 "$work/unsigned.apk" | grep -Fx 'assets/licenses/third-party-licenses.html' > /dev/null
+unzip -Z -1 "$work/unsigned.apk" | grep -Fx \
+    'assets/licenses/LicenseRef-Slint-Royalty-free-2.0.md' > /dev/null
 grep -F "minSdkVersion:'30'" "$work/manifest.txt" > /dev/null
 grep -F "targetSdkVersion:'36'" "$work/manifest.txt" > /dev/null
 if [[ "$profile" == unified ]]; then
@@ -133,4 +152,5 @@ if apksigner verify "$work/unsigned.apk" >/dev/null 2>&1; then
 fi
 if [[ "$count" == 0 ]];then echo "Platform bridge and resources compile.";exit 0;fi
 cp "$work/unsigned.apk" "$out/harbor-unsigned.apk"
+scripts/update-apk-checksums.sh "$out" harbor-unsigned.apk
 sha256sum "$out/harbor-unsigned.apk"

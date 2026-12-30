@@ -458,7 +458,6 @@ fn bip352_official_receiving_vectors_and_k8() {
                     .unwrap_or_default(),
             );
             let transaction = ScanTransaction {
-                consensus_valid: true,
                 has_taproot_output: !outputs.is_empty(),
                 spends_future_segwit: false,
                 inputs: scan_inputs(
@@ -479,7 +478,7 @@ fn bip352_official_receiving_vectors_and_k8() {
             )
             .expect("watch-only receiver vector");
             let indexed_scan = if let Some(tweak_data) =
-                SilentPaymentTweakData::from_validated_transaction(&transaction)
+                SilentPaymentTweakData::from_transaction(&transaction)
                     .expect("valid receiver tweak data")
             {
                 let scanner = SilentPaymentWatchOnlyScanner::new(
@@ -644,7 +643,6 @@ fn bip352_watch_only_scanner_reuses_index_for_100k_labels() {
                 .unwrap_or_default(),
         );
         let transaction = ScanTransaction {
-            consensus_valid: true,
             has_taproot_output: !outputs.is_empty(),
             spends_future_segwit: false,
             inputs: scan_inputs(
@@ -674,6 +672,59 @@ fn bip352_watch_only_scanner_reuses_index_for_100k_labels() {
             assert!(matches.iter().any(|output| output.label.is_none()));
         }
     }
+}
+
+#[cfg(feature = "testnet4")]
+#[test]
+fn bip352_watch_only_scanner_uses_index_when_large_label_precompute_is_skipped() {
+    let vectors: Vec<Value> = serde_json::from_slice(
+        &fs::read(vector_file("bip352.json")).expect("cached official BIP352 vectors"),
+    )
+    .expect("valid vector JSON");
+    let receiving = &vectors[15]["receiving"][0];
+    let key_material = &receiving["given"]["key_material"];
+    let scan_key = secret_from_hex(key_material["scan_priv_key"].as_str().expect("scan secret"));
+    let spend_key = secret_from_hex(
+        key_material["spend_priv_key"]
+            .as_str()
+            .expect("spend secret"),
+    );
+    let scanner = SilentPaymentWatchOnlyScanner::new(
+        scan_key,
+        spend_key.public_key_sec1().expect("spend public key"),
+        (0..4_097).collect(),
+    )
+    .expect("large-label watch-only scanner");
+    let outputs = taproot_outputs(
+        receiving["given"]["outputs"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    );
+    let transaction = ScanTransaction {
+        has_taproot_output: !outputs.is_empty(),
+        spends_future_segwit: false,
+        inputs: scan_inputs(
+            receiving["given"]["vin"]
+                .as_array()
+                .expect("receiver inputs"),
+        ),
+        taproot_outputs: outputs,
+    };
+    let matches = scanner.scan(&transaction).expect("large-label scan");
+    let mut expected: Vec<String> = receiving["expected"]["outputs"]
+        .as_array()
+        .expect("expected outputs")
+        .iter()
+        .filter_map(|output| output["pub_key"].as_str().map(str::to_owned))
+        .collect();
+    expected.sort();
+    let mut actual: Vec<String> = matches
+        .iter()
+        .map(|output| hex(&output.output_xonly_pubkey))
+        .collect();
+    actual.sort();
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -800,7 +851,6 @@ fn bip352_active_profile_address_roundtrip_and_safety_guards() {
     assert!(SilentPaymentKeys::from_wallet(&wallet, 1 << 31).is_err());
 
     let invalid_scan = ScanTransaction {
-        consensus_valid: false,
         has_taproot_output: true,
         spends_future_segwit: false,
         inputs: vec![],
@@ -812,7 +862,6 @@ fn bip352_active_profile_address_roundtrip_and_safety_guards() {
             .is_empty()
     );
     let future_segwit = ScanTransaction {
-        consensus_valid: true,
         has_taproot_output: true,
         spends_future_segwit: true,
         inputs: vec![],

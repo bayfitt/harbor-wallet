@@ -1,0 +1,19 @@
+title = "Harbor exact public test-fixture exceptions"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allow only generic-api-key and private-key detections in individually reviewed public or deterministic test fixtures. Do not add paths without provenance review."
+targetRules = ["generic-api-key", "private-key"]
+paths = [
+  '''(^|/)android/qa/PhoneChecks\.java$''',
+  '''(^|/)crates/airgap/src/tests\.rs$''',
+  '''(^|/)crates/consensus/tests/data/bip341_wallet_test_vectors\.json$''',
+  '''(^|/)crates/private-payments/tests/vectors/bip352\.json$''',
+  '''(^|/)fixtures/wycheproof/(chacha20_poly1305_test|hmac_sha256_test|hmac_sha512_test|pbkdf2_hmacsha512_test|xchacha20_poly1305_test)\.json$''',
+  '''(^|/)ports/arti/Cargo\.toml$''',
+  '''(^|/)ports/arti/tor-keymgr-0\.49\.0/src/key_specifier\.rs$''',
+  '''(^|/)ports/arti/tor-keymgr-0\.49\.0/testdata/(dsa_openssh|ed25519_expanded_openssh(_bad)?|ed25519_openssh(_bad)?|x25519_openssh(_unknown_algorithm)?)\.private$''',
+  '''(^|/)qa/wabisabi/fixtures/nwabisabi-852affa-managed-session\.json$'''
+]

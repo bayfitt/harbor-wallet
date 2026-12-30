@@ -99,7 +99,10 @@ impl Fixture {
     fn exchange(&self, wire: &[u8]) -> Vec<u8> {
         let mut socket = TcpStream::connect_timeout(&self.public, Duration::from_secs(3)).unwrap();
         socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            // Keep the test client deadline above the service's five-second
+            // I/O deadline. On a shared host, a slow scheduler must not make
+            // both peers time out at the same instant and hide the response.
+            .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
         socket
             .set_write_timeout(Some(Duration::from_secs(5)))
@@ -107,10 +110,16 @@ impl Fixture {
         socket.write_all(wire).unwrap();
         socket.flush().unwrap();
         let mut body = vec![];
+        let request_line = wire.split(|byte| *byte == b'\n').next().unwrap_or_default();
         socket
             .take(MAX_RESPONSE as u64 + 1)
             .read_to_end(&mut body)
-            .unwrap();
+            .unwrap_or_else(|error| {
+                panic!(
+                    "failed reading Companion response for {:?}: {error}",
+                    String::from_utf8_lossy(request_line)
+                )
+            });
         assert!(body.len() <= MAX_RESPONSE);
         body
     }

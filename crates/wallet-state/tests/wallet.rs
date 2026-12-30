@@ -1,8 +1,12 @@
 //! Public BIP39 test vector only. Never use these words in a funded wallet.
-use wallet_keys::{Payment, create_watch_psbt, extract_signed_transaction, restore_mnemonic};
+use wallet_keys::restore_mnemonic;
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
+use wallet_keys::{Payment, create_rbf_replacement, create_watch_psbt, extract_signed_transaction};
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
 use wallet_state::{
-    Anchor, Batch, Creation, Delta, Error, Observation, Path, Session, Source, inbox,
+    Anchor, Batch, Coin, Delta, Error, Observation, Path, Source, inbox, ledger::CoinSource,
 };
+use wallet_state::{Creation, Session};
 const WORDS: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const PW: &str = "fixture wallet test only 456";
@@ -14,6 +18,24 @@ fn software() -> Creation<'static> {
     }
 }
 
+fn test_wallet(root: &std::path::Path) -> Session {
+    if wallet_state::EXTERNAL_MAINNET_SIGNER_ONLY {
+        let signer = restore_mnemonic(WORDS, "").unwrap();
+        let descriptor = signer.account().descriptor(0).unwrap();
+        Session::create(
+            root,
+            Creation::Watch {
+                descriptor_or_tpub: &descriptor,
+            },
+            PW,
+        )
+        .unwrap()
+    } else {
+        Session::create(root, software(), PW).unwrap()
+    }
+}
+
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
 fn deposit(session: &Session) -> Batch {
     let watch = session.watch().unwrap();
     let path = Path {
@@ -51,11 +73,306 @@ fn deposit(session: &Session) -> Batch {
         }],
     }
 }
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
 fn deliver(wallet: &mut Session, batch: &Batch) -> wallet_state::Result<()> {
     let packet = inbox::seal_for_watch(&wallet.watch()?, &serde_json::to_vec(batch).unwrap())?;
     wallet.accept(&packet)
 }
+
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
+fn psbt_compact_size(bytes: &[u8], position: &mut usize) -> usize {
+    let first = bytes[*position];
+    *position += 1;
+    match first {
+        0..=252 => usize::from(first),
+        253 => {
+            let value = u16::from_le_bytes(bytes[*position..*position + 2].try_into().unwrap());
+            *position += 2;
+            usize::from(value)
+        }
+        254 => {
+            let value = u32::from_le_bytes(bytes[*position..*position + 4].try_into().unwrap());
+            *position += 4;
+            value as usize
+        }
+        255 => {
+            let value = u64::from_le_bytes(bytes[*position..*position + 8].try_into().unwrap());
+            *position += 8;
+            usize::try_from(value).unwrap()
+        }
+    }
+}
+
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
+fn set_single_input_sequence(psbt: &wallet_keys::Psbt, sequence: u32) -> wallet_keys::Psbt {
+    let mut bytes = psbt.serialize().unwrap();
+    assert_eq!(&bytes[..5], b"psbt\xff");
+    let mut position = 5;
+    loop {
+        let key_len = psbt_compact_size(&bytes, &mut position);
+        assert_ne!(key_len, 0, "PSBT global unsigned transaction is missing");
+        let key = &bytes[position..position + key_len];
+        position += key_len;
+        let value_len = psbt_compact_size(&bytes, &mut position);
+        if key == [0x00] {
+            assert!(value_len >= 46);
+            assert_eq!(bytes[position + 4], 1, "fixture uses one input");
+            let sequence_offset = position + 42;
+            bytes[sequence_offset..sequence_offset + 4].copy_from_slice(&sequence.to_le_bytes());
+            return wallet_keys::parse_psbt(&bytes).unwrap();
+        }
+        position += value_len;
+        assert!(position < bytes.len());
+    }
+}
+
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
+fn add_second_coin(session: &mut Session) -> Coin {
+    let coin = Coin {
+        txid: "22".repeat(32),
+        vout: 1,
+        value: 70_000,
+        source: CoinSource::AccountPath {
+            path: Path {
+                branch: 0,
+                index: 1,
+            },
+        },
+        height: 42,
+        coinbase: false,
+        notification: false,
+        spent_by: None,
+    };
+    session
+        .edit(|book| {
+            book.coins.insert(coin.key(), coin.clone());
+            Ok(())
+        })
+        .unwrap();
+    coin
+}
+
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
+fn replacement_fixture(session: &Session, coin: &Coin) -> wallet_keys::Psbt {
+    replacement_fixture_with_payment(session, coin, 30_000, 4)
+}
+
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
+fn replacement_fixture_with_payment(
+    session: &Session,
+    coin: &Coin,
+    amount_sats: u64,
+    address_index: u32,
+) -> wallet_keys::Psbt {
+    let draft = create_watch_psbt(
+        session.account(),
+        &[coin.as_account_input().unwrap()],
+        &[Payment::new(
+            session.account().address(0, address_index).unwrap(),
+            amount_sats,
+        )],
+        2,
+        3,
+    )
+    .unwrap();
+    set_single_input_sequence(&draft, u32::MAX - 2)
+}
+
 #[test]
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
+fn replacement_rejects_changed_recipient_value_and_under_incremental_fee() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::create(dir.path(), software(), PW).unwrap();
+    let batch = deposit(&session);
+    deliver(&mut session, &batch).unwrap();
+    let coin = session.book().coins.values().next().unwrap().clone();
+    let original = replacement_fixture(&session, &coin);
+    let normal = create_rbf_replacement(&original, session.account(), 1_000, 2_000).unwrap();
+    assert!(
+        session
+            .validate_replacement_spend(&normal, &original, NOW)
+            .is_ok()
+    );
+
+    let changed_value = replacement_fixture_with_payment(&session, &coin, 29_999, 4);
+    assert!(matches!(
+        session.validate_replacement_spend(&changed_value, &original, NOW),
+        Err(Error::Mismatch)
+    ));
+    let changed_recipient = replacement_fixture_with_payment(&session, &coin, 30_000, 5);
+    assert!(matches!(
+        session.validate_replacement_spend(&changed_recipient, &original, NOW),
+        Err(Error::Mismatch)
+    ));
+
+    let below_incremental_floor =
+        create_rbf_replacement(&original, session.account(), 1, 2_000).unwrap();
+    let original_review =
+        wallet_keys::review_psbt_with_account(&original, session.account()).unwrap();
+    let replacement_review =
+        wallet_keys::review_psbt_with_account(&below_incremental_floor, session.account()).unwrap();
+    assert_eq!(replacement_review.fee_sats - original_review.fee_sats, 1);
+    assert!(
+        replacement_review.fee_sats - original_review.fee_sats
+            < replacement_review.estimated_vbytes
+    );
+    assert!(matches!(
+        session.validate_replacement_spend(&below_incremental_floor, &original, NOW),
+        Err(Error::Amount)
+    ));
+}
+
+#[test]
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
+fn replacement_requires_the_exact_unreserved_predecessor_input_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::create(dir.path(), software(), PW).unwrap();
+    let batch = deposit(&session);
+    deliver(&mut session, &batch).unwrap();
+    let original_coin = session.book().coins.values().next().unwrap().clone();
+    let alternate_coin = add_second_coin(&mut session);
+    let original = replacement_fixture(&session, &original_coin);
+    let alternate = replacement_fixture(&session, &alternate_coin);
+    let replacement = create_rbf_replacement(&original, session.account(), 100, 20_000).unwrap();
+
+    assert!(matches!(
+        session.validate_replacement_spend(&alternate, &original, NOW),
+        Err(Error::Mismatch)
+    ));
+    assert!(matches!(
+        session.sign_replacement(
+            &alternate,
+            Session::draft_id(&alternate).unwrap(),
+            &original,
+            PW,
+            NOW,
+        ),
+        Err(Error::Mismatch)
+    ));
+    assert!(session.book().reserved.is_empty());
+
+    let replacement_id = replacement.transaction_id();
+    let signer = restore_mnemonic(WORDS, "").unwrap();
+    let review = wallet_keys::review_psbt_with_account(&replacement, session.account()).unwrap();
+    let approval = wallet_keys::approve_review(&review, true).unwrap();
+    let mut signed = replacement.clone();
+    wallet_keys::sign_psbt(&signer, &mut signed, &approval).unwrap();
+    session
+        .reserve_replacement_spend(&signed, &original, NOW)
+        .unwrap();
+    assert_eq!(signed.transaction_id(), replacement_id);
+    assert_eq!(
+        session.book().reserved.get(&original_coin.key()),
+        Some(&replacement_id)
+    );
+    assert!(!session.book().reserved.contains_key(&alternate_coin.key()));
+    drop(session);
+
+    let reopened = Session::open(dir.path(), PW).unwrap();
+    assert_eq!(
+        reopened.book().reserved.get(&original_coin.key()),
+        Some(&replacement_id)
+    );
+    assert!(!reopened.book().reserved.contains_key(&alternate_coin.key()));
+}
+
+#[test]
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
+fn failed_replacement_reservation_transfer_preserves_every_prior_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::create(dir.path(), software(), PW).unwrap();
+    let batch = deposit(&session);
+    deliver(&mut session, &batch).unwrap();
+    let original_coin = session.book().coins.values().next().unwrap().clone();
+    let extra_coin = add_second_coin(&mut session);
+    let original = replacement_fixture(&session, &original_coin);
+    let original_id = original.transaction_id();
+    session
+        .sign(&original, Session::draft_id(&original).unwrap(), PW, NOW)
+        .unwrap();
+    session
+        .edit(|book| {
+            book.reserved.insert(extra_coin.key(), original_id.clone());
+            Ok(())
+        })
+        .unwrap();
+    let replacement = create_rbf_replacement(&original, session.account(), 100, 20_000).unwrap();
+    let replacement_id = replacement.transaction_id();
+
+    assert!(
+        session
+            .validate_replacement_spend(&replacement, &original, NOW)
+            .is_ok()
+    );
+    assert!(matches!(
+        session.sign_replacement(
+            &replacement,
+            Session::draft_id(&replacement).unwrap(),
+            &original,
+            PW,
+            NOW,
+        ),
+        Err(Error::Mismatch)
+    ));
+    assert_eq!(
+        session.book().reserved.get(&original_coin.key()),
+        Some(&original_id)
+    );
+    assert_eq!(
+        session.book().reserved.get(&extra_coin.key()),
+        Some(&original_id)
+    );
+    assert_ne!(
+        session.book().reserved.get(&original_coin.key()),
+        Some(&replacement_id)
+    );
+    drop(session);
+
+    let mut reopened = Session::open(dir.path(), PW).unwrap();
+    assert_eq!(
+        reopened.book().reserved.get(&original_coin.key()),
+        Some(&original_id)
+    );
+    assert_eq!(
+        reopened.book().reserved.get(&extra_coin.key()),
+        Some(&original_id)
+    );
+    reopened
+        .edit(|book| {
+            book.reserved.remove(&extra_coin.key());
+            Ok(())
+        })
+        .unwrap();
+    reopened
+        .sign_replacement(
+            &replacement,
+            Session::draft_id(&replacement).unwrap(),
+            &original,
+            PW,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(
+        reopened.book().reserved.get(&original_coin.key()),
+        Some(&replacement_id)
+    );
+    assert!(!reopened.book().reserved.contains_key(&extra_coin.key()));
+    drop(reopened);
+
+    let after_transfer = Session::open(dir.path(), PW).unwrap();
+    assert_eq!(
+        after_transfer.book().reserved.get(&original_coin.key()),
+        Some(&replacement_id)
+    );
+    assert!(
+        !after_transfer
+            .book()
+            .reserved
+            .contains_key(&extra_coin.key())
+    );
+}
+#[test]
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
 fn encrypt_lock_restore_scan_sign_and_reserve() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path();
@@ -185,7 +502,7 @@ fn encrypt_lock_restore_scan_sign_and_reserve() {
 fn android_password_grant_is_wallet_bound_and_opens_the_existing_wallet() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
-    let session = Session::create(first.path(), software(), PW).unwrap();
+    let session = test_wallet(first.path());
     let grant = session.wallet_password_grant(PW).unwrap();
     assert_eq!(&grant[..4], b"HBP1");
     assert_eq!(&grant[38..], PW.as_bytes());
@@ -196,7 +513,7 @@ fn android_password_grant_is_wallet_bound_and_opens_the_existing_wallet() {
     let mut wrong_password = grant.clone();
     *wrong_password.last_mut().unwrap() ^= 1;
     assert!(session.password_from_grant(&wrong_password).is_err());
-    let other = Session::create(second.path(), software(), PW).unwrap();
+    let other = test_wallet(second.path());
     assert!(other.password_from_grant(&grant).is_err());
     drop(other);
     drop(session);
@@ -230,6 +547,7 @@ fn watch_only_never_materializes_signer() {
 }
 
 #[test]
+#[cfg(not(all(feature = "mainnet", feature = "external-mainnet-signer")))]
 fn shared_ledger_gap_approval_and_reservation() {
     use multisig::{Input, Packet, Policy, public_cosigner};
     let temp = tempfile::tempdir().unwrap();
@@ -356,7 +674,7 @@ fn shared_ledger_gap_approval_and_reservation() {
 fn watchtower_delivery_is_one_use_password_gated_and_not_part_of_view_grant() {
     use wallet_state::towers::{Delivery, Invitation};
     let root = tempfile::tempdir().unwrap();
-    let session = Session::create(root.path(), software(), PW).unwrap();
+    let session = test_wallet(root.path());
     let view = session.view_grant(PW).unwrap();
     drop(session);
     let mut wallet = Session::open_view(root.path(), &view).unwrap();

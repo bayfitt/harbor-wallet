@@ -258,9 +258,8 @@ pub fn tweaks_for_validated_block(
         else {
             continue;
         };
-        let Some(tweak_data) =
-            SilentPaymentTweakData::from_validated_transaction(&scan_transaction)
-                .map_err(|_| Error::Mismatch)?
+        let Some(tweak_data) = SilentPaymentTweakData::from_transaction(&scan_transaction)
+            .map_err(|_| Error::Mismatch)?
         else {
             continue;
         };
@@ -339,7 +338,6 @@ fn scan_transaction_view(
         .collect();
     Ok(Some((
         ScanTransaction {
-            consensus_valid: true,
             has_taproot_output: true,
             spends_future_segwit,
             inputs,
@@ -787,7 +785,6 @@ mod tests {
         ];
         let taproot_outputs_with_vouts = collect_taproot_outputs_with_vouts(&outputs);
         let scan = ScanTransaction {
-            consensus_valid: true,
             has_taproot_output: true,
             spends_future_segwit: false,
             inputs: vec![
@@ -804,7 +801,7 @@ mod tests {
         assert_eq!(matches[0].output_index, 1);
         assert_eq!(matches[0].output_xonly_pubkey, payment[0].xonly_pubkey);
 
-        let tweak_data = SilentPaymentTweakData::from_validated_transaction(&scan)
+        let tweak_data = SilentPaymentTweakData::from_transaction(&scan)
             .unwrap()
             .unwrap();
         let tweak_matches = scanner

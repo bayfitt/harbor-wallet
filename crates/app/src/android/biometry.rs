@@ -1,6 +1,10 @@
 //! Android Keystore per-operation user authentication for wallet-password
 //! actions. The wallet password is released only after OS authentication.
 use super::*;
+use crate::model::{
+    Controller, biometric_callback_can_replace, biometric_callback_is_current, biometric_response,
+    split_biometric_response,
+};
 use wallet_state::files;
 const SIGNAL: &str = "Landroid/os/CancellationSignal;";
 const CIPHER: &str = "Ljavax/crypto/Cipher;";
@@ -35,55 +39,165 @@ const MIN_ENCRYPTED_WALLET_GRANT_LEN: usize = checked_add(
 const MAX_ENCRYPTED_WALLET_GRANT_LEN: usize =
     checked_add(MAX_PASSWORD_GRANT_LEN, checked_add(GCM_IV_LEN, GCM_TAG_LEN));
 
-fn state(e: &mut JNIEnv<'_>, a: &JObject<'_>, success: bool) -> JR<()> {
-    render::dispatch(
-        e,
-        a,
-        15,
-        if success { 1. } else { 0. },
-        0.,
-        Zeroizing::default(),
-    )
+fn state(e: &mut JNIEnv<'_>, a: &JObject<'_>, request_id: Option<i64>, success: bool) -> JR<()> {
+    let data = request_id
+        .map(|id| biometric_response(id, &[]))
+        .unwrap_or_default();
+    state_data(e, a, data, success)
+}
+fn state_data(
+    e: &mut JNIEnv<'_>,
+    a: &JObject<'_>,
+    data: Zeroizing<Vec<u8>>,
+    success: bool,
+) -> JR<()> {
+    render::dispatch(e, a, 15, if success { 1. } else { 0. }, 0., data)
+}
+fn callback_object_is_current(e: &mut JNIEnv<'_>, a: &JObject<'_>, cb: &JObject<'_>) -> JR<bool> {
+    let current = get(e, a, "auth", AUTH)?;
+    Ok(!current.is_null() && e.is_same_object(cb, &current)?)
+}
+fn callback_is_current(e: &mut JNIEnv<'_>, a: &JObject<'_>, cb: &JObject<'_>) -> JR<bool> {
+    // Queued starts require both listener identity and a valid request marker.
+    // Controller liveness is separately enforced by the reservation CAS just
+    // before the main-handler calls start().
+    let current = get(e, a, "auth", AUTH)?;
+    if current.is_null() || !e.is_same_object(cb, &current)? {
+        return Ok(false);
+    }
+    let candidate = callback_request_id(e, cb)?;
+    let active = callback_request_id(e, &current)?;
+    Ok(biometric_callback_is_current(Some(active), candidate))
+}
+fn detach_and_cancel_callback(e: &mut JNIEnv<'_>, a: &JObject<'_>, cb: &JObject<'_>) -> JR<()> {
+    // Cleanup is keyed by callback-object identity rather than parsing the
+    // grant marker: finish() deliberately zeroizes that Java array before
+    // detach runs, and malformed grants must not leave a prompt attached.
+    if callback_object_is_current(e, a, cb)? {
+        reset(e, a, "auth", AUTH)?;
+    }
+    let memory = get(e, cb, "grant", "[B")?;
+    if !memory.is_null() {
+        wipe_bytes(e, &memory)?;
+    }
+    reset(e, cb, "grant", "[B")?;
+    reset(e, cb, "cipher", CIPHER)?;
+    let signal = get(e, cb, "signal", SIGNAL)?;
+    if !signal.is_null() {
+        void(e, &signal, "cancel")?;
+    }
+    Ok(())
 }
 pub(super) fn cancel(e: &mut JNIEnv<'_>, a: &JObject<'_>) -> JR<()> {
     let cb = get(e, a, "auth", AUTH)?;
     if cb.is_null() {
         return Ok(());
     }
-    reset(e, a, "auth", AUTH)?;
-    let memory = get(e, &cb, "grant", "[B")?;
-    wipe_bytes(e, &memory)?;
-    reset(e, &cb, "grant", "[B")?;
-    reset(e, &cb, "cipher", CIPHER)?;
-    let signal = get(e, &cb, "signal", SIGNAL)?;
-    if !signal.is_null() {
-        void(e, &signal, "cancel")?;
-    }
-    Ok(())
+    detach_and_cancel_callback(e, a, &cb)
 }
-pub(super) fn begin(e: &mut JNIEnv<'_>, a: &JObject<'_>, op: String) -> JR<()> {
-    cancel(e, a)?;
+pub(super) fn begin(
+    e: &mut JNIEnv<'_>,
+    a: &JObject<'_>,
+    op: String,
+    request: Option<i64>,
+) -> JR<()> {
+    if op == "disable" {
+        cancel(e, a)?;
+        let generation = number(e, a, "epoch")?;
+        return task::on(e, a, "render", move |e, a| {
+            render::begin_biometric(&op, request);
+            task::on(e, a, "main", move |e, a| {
+                if !valid(e, a, generation)? {
+                    return Ok(());
+                }
+                if yes(e, a, "active")? {
+                    let no_callback = JObject::null();
+                    if start(e, a, &no_callback, &op, None, &[]).is_err() {
+                        state(e, a, None, false)?;
+                    }
+                } else {
+                    state(e, a, None, false)?;
+                }
+                Ok(())
+            })
+        });
+    }
+    let Some(start_token) = request.filter(|request_id| *request_id > 0) else {
+        return Err(invalid());
+    };
+    let current = get(e, a, "auth", AUTH)?;
+    if !current.is_null() {
+        let Ok(current_id) = callback_request_id(e, &current) else {
+            return Ok(());
+        };
+        if !biometric_callback_can_replace(Some(current_id), start_token) {
+            return Ok(());
+        }
+        detach_and_cancel_callback(e, a, &current)?;
+    }
     let cb = listener(e, "Auth", a)?;
+    set_callback_request_id(e, &cb, start_token)?;
     set(e, a, "auth", AUTH, &cb)?;
+    let callback = e.new_global_ref(&cb)?;
     let generation = number(e, a, "epoch")?;
-    task::on(e, a, "render", move |e, a| {
+    let queued = task::on(e, a, "render", move |e, a| {
+        if !callback_is_current(e, a, callback.as_obj())? {
+            return Ok(());
+        }
+        let request = render::begin_biometric(&op, request);
+        let Some((request_id, live_reservation)) = request else {
+            let callback = e.new_global_ref(callback.as_obj())?;
+            let callback_for_check = e.new_global_ref(callback.as_obj())?;
+            let queued = task::on(e, a, "main", move |e, a| {
+                if valid(e, a, generation)? && callback_is_current(e, a, callback.as_obj())? {
+                    detach_and_cancel_callback(e, a, callback.as_obj())?;
+                }
+                Ok(())
+            });
+            if queued.is_err() && callback_is_current(e, a, callback_for_check.as_obj())? {
+                detach_and_cancel_callback(e, a, callback_for_check.as_obj())?;
+            }
+            return queued;
+        };
+        set_callback_request_id(e, callback.as_obj(), request_id)?;
         let grant = if op == "enroll" {
             render::take_output()
         } else {
             Zeroizing::default()
         };
-        task::on(e, a, "main", move |e, a| {
-            if !valid(e, a, generation)? || get(e, a, "auth", AUTH)?.is_null() {
+        let callback = e.new_global_ref(callback.as_obj())?;
+        let callback_for_check = e.new_global_ref(callback.as_obj())?;
+        let queued = task::on(e, a, "main", move |e, a| {
+            if !valid(e, a, generation)? || !callback_is_current(e, a, callback.as_obj())? {
                 return Ok(());
             }
-            if !yes(e, a, "active")? || start(e, a, &op, &grant).is_err() {
+            if !yes(e, a, "active")? {
+                detach_and_cancel_callback(e, a, callback.as_obj())?;
+                state(e, a, Some(request_id), false)?;
+                return Ok(());
+            }
+            if !Controller::claim_biometric_start(&live_reservation, request_id) {
+                detach_and_cancel_callback(e, a, callback.as_obj())?;
+                return Ok(());
+            }
+            if start(e, a, callback.as_obj(), &op, Some(request_id), &grant).is_err()
+                && callback_is_current(e, a, callback.as_obj())?
+            {
                 clear(e);
-                cancel(e, a)?;
-                state(e, a, false)?;
+                detach_and_cancel_callback(e, a, callback.as_obj())?;
+                state(e, a, Some(request_id), false)?;
             }
             Ok(())
-        })
-    })
+        });
+        if queued.is_err() && callback_is_current(e, a, callback_for_check.as_obj())? {
+            detach_and_cancel_callback(e, a, callback_for_check.as_obj())?;
+        }
+        queued
+    });
+    if queued.is_err() && callback_is_current(e, a, &cb)? {
+        detach_and_cancel_callback(e, a, &cb)?;
+    }
+    queued
 }
 
 fn generate<'a>(
@@ -165,8 +279,21 @@ fn generate<'a>(
     )?;
     object(e, &generator, "generateKey", "Ljavax/crypto/SecretKey;")
 }
-fn start(e: &mut JNIEnv<'_>, a: &JObject<'_>, op: &str, grant: &[u8]) -> JR<()> {
+fn start(
+    e: &mut JNIEnv<'_>,
+    a: &JObject<'_>,
+    cb: &JObject<'_>,
+    op: &str,
+    request_id: Option<i64>,
+    grant: &[u8],
+) -> JR<()> {
     let wallet_file = private_root(e, a)?.join(WALLET_GRANT);
+    // Never replace the Keystore key while an accepted wallet envelope still
+    // refers to it. Removing an existing enrollment is a separate explicit
+    // disable action; an interrupted new enrollment must leave it usable.
+    if op == "enroll" {
+        ensure(!wallet_file.is_file())?;
+    }
     let wallet_mode = op == "enroll" || op == "approve" || wallet_file.is_file();
     let alias_name = if wallet_mode { "wallet.v1" } else { "view.v1" };
     let alias = e.new_string(format!("{}.{}", harbor_net::APPLICATION_ID, alias_name))?;
@@ -206,11 +333,13 @@ fn start(e: &mut JNIEnv<'_>, a: &JObject<'_>, op: &str, grant: &[u8]) -> JR<()> 
             }
         }
         cancel(e, a)?;
-        return state(e, a, true);
+        return state(e, a, None, true);
     }
     let enroll = op == "enroll";
     let approve = op == "approve";
     ensure(enroll || op == "unlock" || approve)?;
+    ensure(callback_is_current(e, a, cb)?)?;
+    let request_id = request_id.filter(|id| *id > 0).ok_or_else(invalid)?;
     let api = sdk(e)?;
     if api >= 30 {
         let manager = service(e, a, "biometric")?;
@@ -234,11 +363,10 @@ fn start(e: &mut JNIEnv<'_>, a: &JObject<'_>, op: &str, grant: &[u8]) -> JR<()> 
             &[JValue::Object(&transformation)],
         )?
         .l()?;
-    let cb = get(e, a, "auth", AUTH)?;
-    flag(e, &cb, "enroll", enroll)?;
-    flag(e, &cb, "wallet", wallet_mode)?;
-    flag(e, &cb, "approve", approve)?;
-    set(e, &cb, "cipher", CIPHER, &cipher)?;
+    flag(e, cb, "enroll", enroll)?;
+    flag(e, cb, "wallet", wallet_mode)?;
+    flag(e, cb, "approve", approve)?;
+    set(e, cb, "cipher", CIPHER, &cipher)?;
     if enroll {
         ensure(
             (PASSWORD_GRANT_HEADER_LEN..=MAX_PASSWORD_GRANT_LEN).contains(&grant.len())
@@ -257,8 +385,9 @@ fn start(e: &mut JNIEnv<'_>, a: &JObject<'_>, op: &str, grant: &[u8]) -> JR<()> 
             "(ILjava/security/Key;)V",
             &[JValue::Int(1), JValue::Object(&key)],
         )?;
-        let bytes = e.byte_array_from_slice(grant)?;
-        set(e, &cb, "grant", "[B", &bytes)?;
+        let packed = biometric_response(request_id, grant);
+        let bytes = e.byte_array_from_slice(&packed)?;
+        set(e, cb, "grant", "[B", &bytes)?;
     } else {
         let encrypted = Zeroizing::new(
             files::read(&file, MAX_ENCRYPTED_WALLET_GRANT_LEN).map_err(|_| invalid())?,
@@ -291,11 +420,12 @@ fn start(e: &mut JNIEnv<'_>, a: &JObject<'_>, op: &str, grant: &[u8]) -> JR<()> 
             "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
             &[JValue::Int(2), JValue::Object(&key), JValue::Object(&spec)],
         )?;
-        let bytes = e.byte_array_from_slice(&encrypted[GCM_IV_LEN..])?;
-        set(e, &cb, "grant", "[B", &bytes)?;
+        let packed = biometric_response(request_id, &encrypted[GCM_IV_LEN..]);
+        let bytes = e.byte_array_from_slice(&packed)?;
+        set(e, cb, "grant", "[B", &bytes)?;
     }
     let signal = e.new_object("android/os/CancellationSignal", "()V", &[])?;
-    set(e, &cb, "signal", SIGNAL, &signal)?;
+    set(e, cb, "signal", SIGNAL, &signal)?;
     let b = widget(e, "android/hardware/biometrics/BiometricPrompt$Builder", a)?;
     let title = if enroll {
         "Enable wallet actions"
@@ -328,7 +458,7 @@ fn start(e: &mut JNIEnv<'_>, a: &JObject<'_>, op: &str, grant: &[u8]) -> JR<()> 
         )?;
     } else {
         let label = e.new_string("Cancel")?;
-        e.call_method(&b,"setNegativeButton",format!("(Ljava/lang/CharSequence;Ljava/util/concurrent/Executor;Landroid/content/DialogInterface$OnClickListener;){PROMPT}"),&[JValue::Object(&label),JValue::Object(&executor),JValue::Object(&cb)])?;
+        e.call_method(&b,"setNegativeButton",format!("(Ljava/lang/CharSequence;Ljava/util/concurrent/Executor;Landroid/content/DialogInterface$OnClickListener;){PROMPT}"),&[JValue::Object(&label),JValue::Object(&executor),JValue::Object(cb)])?;
     }
     let prompt = object(
         e,
@@ -353,14 +483,44 @@ fn start(e: &mut JNIEnv<'_>, a: &JObject<'_>, op: &str, grant: &[u8]) -> JR<()> 
             JValue::Object(&crypto),
             JValue::Object(&signal),
             JValue::Object(&executor),
-            JValue::Object(&cb),
+            JValue::Object(cb),
         ],
     )?;
     Ok(())
 }
-fn finish(e: &mut JNIEnv<'_>, a: &JObject<'_>, cb: &JObject<'_>) -> JR<Zeroizing<Vec<u8>>> {
+fn callback_request_id(e: &mut JNIEnv<'_>, cb: &JObject<'_>) -> JR<i64> {
+    let memory = JByteArray::from(get(e, cb, "grant", "[B")?);
+    let packed = Zeroizing::new(e.convert_byte_array(&memory)?);
+    let Some((request_id, _)) = split_biometric_response(&packed) else {
+        return Err(invalid());
+    };
+    Ok(request_id)
+}
+fn set_callback_request_id(e: &mut JNIEnv<'_>, cb: &JObject<'_>, request_id: i64) -> JR<()> {
+    ensure(request_id > 0)?;
+    let marker = biometric_response(request_id, &[]);
+    let bytes = e.byte_array_from_slice(&marker)?;
+    set(e, cb, "grant", "[B", &bytes)
+}
+
+enum FinishedBiometric {
+    Enrollment {
+        request_id: i64,
+        encrypted_wallet_grant: Zeroizing<Vec<u8>>,
+    },
+    Grant {
+        request_id: i64,
+        grant: Zeroizing<Vec<u8>>,
+    },
+}
+
+fn finish(e: &mut JNIEnv<'_>, cb: &JObject<'_>) -> JR<FinishedBiometric> {
     let cipher = get(e, cb, "cipher", CIPHER)?;
-    let bytes = get(e, cb, "grant", "[B")?;
+    let memory = JByteArray::from(get(e, cb, "grant", "[B")?);
+    let packed = Zeroizing::new(e.convert_byte_array(&memory)?);
+    wipe_bytes(e, &memory)?;
+    let (request_id, ciphertext) = split_biometric_response(&packed).ok_or_else(invalid)?;
+    let bytes = e.byte_array_from_slice(ciphertext)?;
     let domain = if yes(e, cb, "wallet")? {
         WALLET_DOMAIN
     } else {
@@ -376,6 +536,7 @@ fn finish(e: &mut JNIEnv<'_>, a: &JObject<'_>, cb: &JObject<'_>) -> JR<Zeroizing
     if data.is_err() {
         clear(e);
     }
+    wipe_bytes(e, &bytes)?;
     wipe_bytes(e, &raw)?;
     let grant = data?;
     if yes(e, cb, "enroll")? {
@@ -386,18 +547,19 @@ fn finish(e: &mut JNIEnv<'_>, a: &JObject<'_>, cb: &JObject<'_>) -> JR<Zeroizing
                 && (PASSWORD_GRANT_HEADER_LEN..=MAX_PASSWORD_GRANT_LEN).contains(&grant.len()),
         )?;
         encrypted.extend_from_slice(&grant);
-        files::atomic(&private_root(e, a)?.join(WALLET_GRANT), &encrypted, true)
-            .map_err(|_| invalid())?;
-        Ok(Zeroizing::default())
+        Ok(FinishedBiometric::Enrollment {
+            request_id,
+            encrypted_wallet_grant: encrypted,
+        })
     } else if yes(e, cb, "wallet")? {
         ensure(
             (PASSWORD_GRANT_HEADER_LEN..=MAX_PASSWORD_GRANT_LEN).contains(&grant.len())
                 && &grant[..4] == b"HBP1",
         )?;
-        Ok(grant)
+        Ok(FinishedBiometric::Grant { request_id, grant })
     } else {
         ensure(grant.len() == 100)?;
-        Ok(grant)
+        Ok(FinishedBiometric::Grant { request_id, grant })
     }
 }
 pub(super) fn resume(e: &mut JNIEnv<'_>, a: &JObject<'_>) -> JR<()> {
@@ -405,17 +567,30 @@ pub(super) fn resume(e: &mut JNIEnv<'_>, a: &JObject<'_>) -> JR<()> {
     if cb.is_null() || !yes(e, &cb, "approved")? || !yes(e, a, "active")? {
         return Ok(());
     }
-    let result = finish(e, a, &cb);
+    let request_id = callback_request_id(e, &cb).ok();
+    let approve = yes(e, &cb, "approve")?;
+    let enroll = yes(e, &cb, "enroll")?;
+    let result = finish(e, &cb);
     if result.is_err() {
         clear(e);
     }
-    cancel(e, a)?;
+    detach_and_cancel_callback(e, a, &cb)?;
     match result {
-        Ok(grant) if !grant.is_empty() && yes(e, &cb, "approve")? => {
-            render::dispatch(e, a, 21, 0., 0., grant)
+        Ok(FinishedBiometric::Grant {
+            request_id: id,
+            grant,
+        }) if request_id == Some(id) && !grant.is_empty() => {
+            let response = biometric_response(id, &grant);
+            render::dispatch(e, a, if approve { 21 } else { 14 }, 0., 0., response)
         }
-        Ok(grant) if !grant.is_empty() => render::dispatch(e, a, 14, 0., 0., grant),
-        other => state(e, a, other.is_ok()),
+        Ok(FinishedBiometric::Enrollment {
+            request_id: id,
+            encrypted_wallet_grant,
+        }) if request_id == Some(id) && enroll => {
+            let response = biometric_response(id, &encrypted_wallet_grant);
+            state_data(e, a, response, true)
+        }
+        _ => state(e, a, request_id, false),
     }
 }
 fn current<'a>(e: &mut JNIEnv<'a>, cb: &JObject<'_>) -> JR<Option<JObject<'a>>> {
@@ -427,8 +602,9 @@ fn current<'a>(e: &mut JNIEnv<'a>, cb: &JObject<'_>) -> JR<Option<JObject<'a>>> 
 }
 fn fail(e: &mut JNIEnv<'_>, cb: &JObject<'_>) -> JR<()> {
     if let Some(a) = current(e, cb)? {
+        let request_id = callback_request_id(e, cb).ok();
         cancel(e, &a)?;
-        state(e, &a, false)?;
+        state(e, &a, request_id, false)?;
     }
     Ok(())
 }

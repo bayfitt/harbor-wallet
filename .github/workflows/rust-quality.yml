@@ -20,7 +20,9 @@ jobs:
       SLINT_EMBED_RESOURCES: "true"
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install native build prerequisites
         run: |
@@ -50,7 +52,7 @@ jobs:
           cargo -V
 
       - name: Cache Cargo dependencies and build outputs
-        uses: actions/cache@v4
+        uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -61,6 +63,20 @@ jobs:
 
       - name: Fetch locked dependencies
         run: cargo fetch --locked
+
+      - name: Install pinned cargo-audit
+        run: cargo install --locked cargo-audit --version 0.23.0
+
+      - name: Audit locked Rust dependencies
+        run: scripts/check-cargo-audit.sh
+
+      - name: Install pinned cargo-about
+        run: cargo install --locked --features cli cargo-about --version 0.9.3
+
+      - name: Regenerate and verify third-party license inventory
+        run: |
+          scripts/generate-third-party-licenses.sh
+          git diff --exit-code -- docs/third-party-licenses.html
 
       - name: Verify deterministic source-tree digest
         run: |
@@ -73,6 +89,18 @@ jobs:
           bash -n scripts/build-companion-alpine.sh
           python3 -m unittest discover -s qa/build-provenance -v
 
+      - name: Verify crypto-advisory exception scope
+        run: python3 -m unittest discover -s qa/security -v
+
+      - name: Test isolated firmware core
+        working-directory: firmware/harbor-wallet-core
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/firmware-core
+        run: |
+          cargo fmt -- --check
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+
       - name: Run formatting, all network profiles, strict Clippy and fruit checks
         run: scripts/check-workspace-matrix.sh
 
@@ -82,7 +110,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         run: |
@@ -109,7 +139,9 @@ jobs:
       LEAN_NUM_THREADS: "1"
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install proof extraction prerequisites
         run: |

@@ -148,6 +148,7 @@ fn verify_legacy_scripts(
         None,
         None,
         &mut budget,
+        None,
     )?;
     execute_script(
         tx,
@@ -160,6 +161,7 @@ fn verify_legacy_scripts(
         None,
         None,
         &mut budget,
+        None,
     )?;
     if stack.last().is_none_or(|value| !cast_to_bool(value)) {
         return Err(ConsensusError::InvalidScript(
@@ -195,6 +197,7 @@ fn verify_script_with_stack(
         None,
         None,
         &mut budget,
+        None,
     )?;
     let valid = if matches!(sigversion, SigVersion::WitnessV0) {
         stack.len() == 1 && cast_to_bool(&stack[0])
@@ -217,6 +220,14 @@ fn verify_p2sh(
     coin: &Coin,
     rules: ScriptRules,
 ) -> Result<u64, ConsensusError> {
+    // P2SH still evaluates the unlocking script under legacy Script rules.
+    // This path extracts its pushes directly instead of calling
+    // `execute_script`, so enforce the legacy script-size bound here too.
+    if input.script_sig.len() > 10_000 {
+        return Err(ConsensusError::InvalidScript(
+            "P2SH scriptSig exceeds 10,000 bytes",
+        ));
+    }
     let mut stack = parse_push_only(&input.script_sig)?;
     if stack.len() > 1_000 {
         return Err(ConsensusError::InvalidScript(
@@ -725,11 +736,6 @@ fn verify_taproot(
     if leaf_version != 0xc0 {
         return Ok(0);
     }
-    if script.len() > 10_000 || stack.len() > 1_000 || stack.iter().any(|item| item.len() > 520) {
-        return Err(ConsensusError::InvalidScript(
-            "Taproot witness exceeds consensus limits",
-        ));
-    }
     let witness_size = input
         .witness
         .iter()
@@ -941,7 +947,10 @@ fn parse_script(
             _ => None,
         };
         let push = if let Some(length) = length {
-            if length > 520 {
+            // Tapscript checks the 520-byte element limit when a push is
+            // executed. Decode the complete push here so a later OP_SUCCESSx
+            // can still short-circuit the script as BIP342 requires.
+            if !tapscript && length > 520 {
                 return Err(ConsensusError::InvalidScript(
                     "script push exceeds 520 bytes",
                 ));
@@ -987,6 +996,17 @@ fn execute_tapscript(
     rules: ScriptRules,
     budget: &mut usize,
 ) -> Result<u64, ConsensusError> {
+    // BIP342 decodes the tapscript before checking initial-stack resource
+    // limits. OP_SUCCESSx therefore succeeds even when those limits are
+    // exceeded.
+    let Some(instructions) = parse_script(script, true)? else {
+        return Ok(0);
+    };
+    if initial_stack.len() > 1_000 || initial_stack.iter().any(|item| item.len() > 520) {
+        return Err(ConsensusError::InvalidScript(
+            "tapscript initial stack exceeds limits",
+        ));
+    }
     let mut stack = initial_stack.to_vec();
     if execute_script(
         tx,
@@ -999,6 +1019,7 @@ fn execute_tapscript(
         annex,
         Some(tapleaf_hash),
         budget,
+        Some(instructions),
     )? {
         return Ok(0);
     }
@@ -1020,14 +1041,25 @@ fn execute_script(
     annex: Option<&[u8]>,
     tapleaf_hash: Option<[u8; 32]>,
     budget: &mut usize,
+    parsed_instructions: Option<Vec<Instruction>>,
 ) -> Result<bool, ConsensusError> {
     let tapscript = matches!(sigversion, SigVersion::TapScript);
-    if script.len() > 10_000 {
+    if !tapscript && script.len() > 10_000 {
         return Err(ConsensusError::InvalidScript("script exceeds 10,000 bytes"));
     }
-    let Some(instructions) = parse_script(script, tapscript)? else {
-        return Ok(true);
+    let instructions = if let Some(instructions) = parsed_instructions {
+        instructions
+    } else {
+        let Some(instructions) = parse_script(script, tapscript)? else {
+            return Ok(true);
+        };
+        instructions
     };
+    if tapscript && (stack.len() > 1_000 || stack.iter().any(|item| item.len() > 520)) {
+        return Err(ConsensusError::InvalidScript(
+            "tapscript initial stack exceeds limits",
+        ));
+    }
     let mut op_count = 0usize;
     if !tapscript {
         for instruction in &instructions {
@@ -1378,15 +1410,15 @@ fn check_tapscript_signature(
     codesep_position: u32,
     budget: &mut usize,
 ) -> Result<bool, ConsensusError> {
+    if public_key.is_empty() {
+        return Err(ConsensusError::InvalidScript("empty tapscript public key"));
+    }
     if signature.is_empty() {
         return Ok(false);
     }
     *budget = budget.checked_sub(50).ok_or(ConsensusError::InvalidScript(
         "tapscript sigops budget exhausted",
     ))?;
-    if public_key.is_empty() {
-        return Err(ConsensusError::InvalidScript("empty tapscript public key"));
-    }
     // BIP342 leaves non-32-byte public key types for future upgrades. The
     // nonempty signature still consumes budget, but this version treats the
     // key type as valid without interpreting its signature.
@@ -1957,10 +1989,7 @@ fn is_strict_der_signature(sig: &[u8]) -> bool {
         return false;
     }
     let first_s = sig[s_type_offset + 2];
-    if first_s & 0x80 != 0 || (len_s > 1 && first_s == 0 && sig[s_type_offset + 3] & 0x80 == 0) {
-        return false;
-    }
-    true
+    !(first_s & 0x80 != 0 || (len_s > 1 && first_s == 0 && sig[s_type_offset + 3] & 0x80 == 0))
 }
 
 fn legacy_sighash(
@@ -2259,6 +2288,26 @@ mod tests {
 
     use super::*;
 
+    fn spend_tapscript(script: &[u8], initial_stack: &[Vec<u8>]) -> Result<(), ConsensusError> {
+        let internal_key = SchnorrSigningKey::from_slice(&[8; 32])
+            .map_err(|_| ConsensusError::InvalidScript("invalid test key"))?;
+        let leaf = tapleaf(script, 0xc0);
+        let (output_key, control) = tweaked_output(&internal_key, leaf, 0xc0);
+        let mut script_pubkey = vec![0x51, 0x20];
+        script_pubkey.extend_from_slice(&output_key);
+        let coin = Coin {
+            value_sats: 100_000,
+            script_pubkey,
+            creation_height: 1,
+            is_coinbase: false,
+        };
+        let mut witness = initial_stack.to_vec();
+        witness.push(script.to_vec());
+        witness.push(control);
+        let tx = Transaction::parse(&raw_transaction(&[], Some(&witness))).unwrap();
+        verify_input(&tx, 0, &[coin]).map(|_| ())
+    }
+
     #[test]
     fn mainnet_buried_script_rules_activate_at_core_heights() {
         let tx = Transaction::parse(&raw_transaction(&[], None)).unwrap();
@@ -2279,6 +2328,7 @@ mod tests {
                 None,
                 None,
                 &mut budget,
+                None,
             )?;
             Ok::<bool, ConsensusError>(stack.last().is_some_and(|value| cast_to_bool(value)))
         };
@@ -2591,6 +2641,50 @@ mod tests {
     }
 
     #[test]
+    fn p2sh_script_sig_enforces_legacy_10000_byte_limit() {
+        let redeem_script = [0x51]; // OP_1
+        let mut script_pubkey = vec![0xa9, 0x14];
+        script_pubkey.extend_from_slice(&hash160(&redeem_script));
+        script_pubkey.push(0x87);
+        let coin = Coin {
+            value_sats: 100_000,
+            script_pubkey,
+            creation_height: 1,
+            is_coinbase: false,
+        };
+
+        let script_sig_with_len = |total_len: usize| {
+            let mut script_sig = Vec::with_capacity(total_len);
+            // Nineteen large pushes leave enough room to construct an exact
+            // scriptSig byte boundary while staying below the stack limit.
+            for _ in 0..19 {
+                script_sig.push(0x4d); // PUSHDATA2 for a 520-byte item.
+                script_sig.extend_from_slice(&520u16.to_le_bytes());
+                script_sig.extend_from_slice(&[0x42; 520]);
+            }
+            let remaining = total_len - script_sig.len() - 2 - 1;
+            assert!(remaining <= 75);
+            push(&vec![0x42; remaining], &mut script_sig);
+            push(&redeem_script, &mut script_sig);
+            assert_eq!(script_sig.len(), total_len);
+            script_sig
+        };
+
+        let at_limit =
+            Transaction::parse(&raw_transaction(&script_sig_with_len(10_000), None)).unwrap();
+        assert!(verify_input(&at_limit, 0, std::slice::from_ref(&coin)).is_ok());
+
+        let over_limit =
+            Transaction::parse(&raw_transaction(&script_sig_with_len(10_001), None)).unwrap();
+        assert!(matches!(
+            verify_input(&over_limit, 0, &[coin]),
+            Err(ConsensusError::InvalidScript(
+                "P2SH scriptSig exceeds 10,000 bytes"
+            ))
+        ));
+    }
+
+    #[test]
     fn verifies_p2wsh_multisig_with_bip143_sighash() {
         let signing_key = EcdsaSigningKey::from_slice(&[4; 32]).unwrap();
         let public_key = signing_key
@@ -2744,21 +2838,70 @@ mod tests {
 
     #[test]
     fn tapscript_success_opcode_short_circuits_even_before_malformed_tail() {
-        let internal_key = SchnorrSigningKey::from_slice(&[8; 32]).unwrap();
-        let script = [0x00, 0x50, 0x4c]; // OP_SUCCESSx before an incomplete push.
-        let leaf = tapleaf(&script, 0xc0);
-        let (output_key, control) = tweaked_output(&internal_key, leaf, 0xc0);
-        let mut script_pubkey = vec![0x51, 0x20];
-        script_pubkey.extend_from_slice(&output_key);
-        let coin = Coin {
-            value_sats: 100_000,
-            script_pubkey,
-            creation_height: 1,
-            is_coinbase: false,
-        };
-        let tx =
-            Transaction::parse(&raw_transaction(&[], Some(&[script.to_vec(), control]))).unwrap();
-        verify_input(&tx, 0, &[coin]).unwrap();
+        let mut script = vec![0x00, 0x50]; // OP_0 followed by OP_SUCCESS80.
+        script.extend(std::iter::repeat_n(0x61, 10_000));
+        script.push(0x4c); // Truncated PUSHDATA1 after OP_SUCCESSx.
+        assert!(script.len() > 10_000);
+        spend_tapscript(&script, &[]).unwrap();
+    }
+
+    #[test]
+    fn tapscript_success_opcode_follows_a_well_formed_oversized_push() {
+        let mut script = vec![0x4d, 0x09, 0x02]; // PUSHDATA2, 521 bytes.
+        script.extend(std::iter::repeat_n(0x50, 521)); // OP_SUCCESS bytes are push data.
+        script.push(0x50); // OP_SUCCESS80 after the complete push.
+        spend_tapscript(&script, &[]).unwrap();
+    }
+
+    #[test]
+    fn tapscript_rejects_a_truncated_push_before_success_opcode() {
+        let mut script = vec![0x4d, 0x09, 0x02]; // PUSHDATA2, 521 bytes.
+        script.extend_from_slice(&[0x51, 0x51, 0x51]);
+        script.push(0x50); // This byte is still inside the truncated push.
+        assert!(spend_tapscript(&script, &[]).is_err());
+    }
+
+    #[test]
+    fn tapscript_rejects_an_executed_oversized_push_without_success_opcode() {
+        let mut script = vec![0x4d, 0x09, 0x02]; // PUSHDATA2, 521 bytes.
+        script.extend(std::iter::repeat_n(0x51, 521));
+        script.push(0x75); // OP_DROP
+        script.push(0x51); // OP_1
+        assert!(spend_tapscript(&script, &[]).is_err());
+    }
+
+    #[test]
+    fn tapscript_empty_pubkey_fails_even_with_empty_signature() {
+        // BIP342 requires an empty key to fail before the empty-signature
+        // result can be pushed and consumed by OP_NOT.
+        assert!(matches!(
+            spend_tapscript(&[0xac, 0x91], &[Vec::new(), Vec::new()]),
+            Err(ConsensusError::InvalidScript("empty tapscript public key"))
+        ));
+    }
+
+    #[test]
+    fn tapscript_empty_signature_with_nonempty_pubkey_can_be_negated() {
+        // An empty signature with a non-empty 32-byte public key is false;
+        // unlike the zero-length-key case, OP_NOT may make the script true.
+        spend_tapscript(&[0xac, 0x91], &[Vec::new(), vec![0; 32]]).unwrap();
+    }
+
+    #[test]
+    fn tapscript_has_no_legacy_10_000_byte_script_limit() {
+        let mut script = vec![0x61; 10_000]; // OP_NOP
+        script.push(0x51); // OP_1
+        assert!(script.len() > 10_000);
+        spend_tapscript(&script, &[]).unwrap();
+    }
+
+    #[test]
+    fn tapscript_success_opcode_precedes_initial_stack_resource_checks() {
+        let script = [0x50]; // OP_SUCCESS80
+        let too_many_items = vec![Vec::new(); 1_001];
+        let oversized_item = vec![vec![0; 521]];
+        spend_tapscript(&script, &too_many_items).unwrap();
+        spend_tapscript(&script, &oversized_item).unwrap();
     }
 
     #[test]

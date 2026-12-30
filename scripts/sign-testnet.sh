@@ -36,4 +36,5 @@ apksigner sign --ks "$store" --ks-key-alias harbor-testnet4 --ks-pass "file:$pas
     --v4-signing-enabled false --out "$out/Harbor-Testnet4.apk" "$out/harbor-unsigned.apk"
 apksigner verify --verbose --print-certs "$out/Harbor-Testnet4.apk"
 zipalign -c -P 16 4 "$out/Harbor-Testnet4.apk"
+scripts/update-apk-checksums.sh "$out" Harbor-Testnet4.apk harbor-unsigned.apk
 sha256sum "$out/Harbor-Testnet4.apk"

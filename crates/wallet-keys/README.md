@@ -79,7 +79,9 @@ available.
 script. Signing rejects unverified change claims. The approval token is tied to the unsigned
 transaction, input witness UTXOs, key paths, and sighash type; signing recomputes that digest before
 using the key. Signatures use BIP143 `SIGHASH_ALL`, are normalized to low-S, and are verified before
-finalization and again before raw transaction extraction.
+finalization and again before raw transaction extraction. P2WPKH and Taproot signing stage all
+changes on a copy and replace the caller's PSBT only after every requested input succeeds and the
+result passes signature verification. An error leaves the caller's PSBT unchanged.
 
 PSBT versions 0 and 2 are supported. Fee calculation uses the selected
 inputs only, a conservative P2WPKH input size, serialized output sizes, a 1,000 sat/vB safety cap,
@@ -88,4 +90,4 @@ formats; change is always the wallet's P2WPKH branch.
 
 The crate tests include upstream BIP39, Electrum seed/PBKDF2 and account-key, BIP84, BIP173, BIP350,
 and BIP380 vectors, plus negative tests for checksum, network, tampering, outpoint byte order,
-amount/fee rules, and approval mismatch.
+amount/fee rules, approval mismatch, and failure-atomic multi-input P2WPKH and Taproot signing.

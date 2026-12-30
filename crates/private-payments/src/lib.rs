@@ -337,7 +337,7 @@ pub fn create_silent_payment_outputs(
             let spend_point = point_from_sec1(&request.address.spend_key)?;
             for _ in 0..request.count {
                 let tweak = shared_secret_tweak(&shared_point, k)?;
-                let output_point = spend_point + ProjectivePoint::GENERATOR * tweak;
+                let output_point = spend_point + ProjectivePoint::GENERATOR * *tweak;
                 if bool::from(output_point.is_identity()) {
                     return Err(PaymentError::InvalidScalar);
                 }
@@ -353,7 +353,7 @@ pub fn create_silent_payment_outputs(
     Ok(result)
 }
 
-/// A public input view used by the receiver scanner.
+/// A caller-supplied input view used by the receiver's candidate scanner.
 #[derive(Clone, Debug)]
 pub struct ScanInput {
     pub outpoint_wire: [u8; 36],
@@ -392,8 +392,9 @@ impl ScanInput {
 
 #[derive(Clone, Debug)]
 pub struct ScanTransaction {
-    pub consensus_valid: bool,
+    /// Caller-derived transaction metadata. This crate does not validate consensus or prevouts.
     pub has_taproot_output: bool,
+    /// True when a prevout uses a future SegWit version and the whole transaction is ineligible.
     pub spends_future_segwit: bool,
     /// Include every transaction input; use `ScanInput::ineligible` when no key is usable.
     pub inputs: Vec<ScanInput>,
@@ -423,14 +424,14 @@ impl SilentPaymentTweakData {
         &self.aggregate
     }
 
-    /// Computes public tweak data from all transaction inputs after the caller has established
-    /// that the transaction is consensus-valid and has the BIP352-required prevout information.
-    /// Returns `None` for transactions that are not eligible for Silent Payment scanning.
-    pub fn from_validated_transaction(transaction: &ScanTransaction) -> Result<Option<Self>> {
-        if !transaction.consensus_valid
-            || !transaction.has_taproot_output
-            || transaction.spends_future_segwit
-        {
+    /// Computes public tweak data from the caller-supplied transaction and prevout view.
+    ///
+    /// This is a BIP352 algorithm helper, not a consensus validator. The caller must validate the
+    /// transaction and bind these inputs to authenticated prevouts before using a match as
+    /// confirmed wallet evidence. Returns `None` for transactions that are not eligible for
+    /// Silent Payment scanning.
+    pub fn from_transaction(transaction: &ScanTransaction) -> Result<Option<Self>> {
+        if !transaction.has_taproot_output || transaction.spends_future_segwit {
             return Ok(None);
         }
 
@@ -462,7 +463,7 @@ impl SilentPaymentTweakData {
         let aggregate_public = point_to_sec1(aggregate)?;
         let input_hash = input_hash(&smallest, &aggregate_public)?;
         let scalar = strict_scalar(&input_hash)?;
-        let tweak_data = point_to_sec1(aggregate * scalar)?;
+        let tweak_data = point_to_sec1(aggregate * *scalar)?;
         Self::from_bytes(tweak_data).map(Some)
     }
 }
@@ -665,7 +666,12 @@ fn scan_outputs_with_index(
     taproot_outputs: &[[u8; 32]],
 ) -> Result<Vec<ScannedOutput>> {
     let mut groups = scan_output_groups(taproot_outputs)?;
-    if label_index.ordered_candidates.len() < groups.len() {
+    // `ordered_candidates` is intentionally empty when labels exceed the
+    // precomputation cap. In that case the point-index lookup path below is
+    // still available and must not fall through to an empty candidate scan.
+    if !label_index.ordered_candidates.is_empty()
+        && label_index.ordered_candidates.len() < groups.len()
+    {
         return scan_outputs_from_label_candidates(
             label_index,
             shared_point,
@@ -692,7 +698,7 @@ fn scan_outputs_with_index(
         }
 
         let start = found.len();
-        let tweak_bytes: [u8; 32] = tweak.to_bytes().into();
+        let tweak_bytes = Zeroizing::new(<[u8; 32]>::from(tweak.to_bytes()));
         for group in groups.iter_mut().filter(|group| group.remaining) {
             let label = if group.xonly_pubkey == unlabeled_xonly {
                 Some(OutputLabel {
@@ -718,7 +724,7 @@ fn scan_outputs_with_index(
                     label: label.label,
                     label_order: label.order,
                     output_xonly_pubkey: group.xonly_pubkey,
-                    shared_secret_tweak: Zeroizing::new(tweak_bytes),
+                    shared_secret_tweak: Zeroizing::new(*tweak_bytes),
                 });
             }
             group.remaining = false;
@@ -767,7 +773,7 @@ fn scan_outputs_from_label_candidates(
         let offset = ProjectivePoint::mul_by_generator(&tweak);
         let base = label_index.spend_point + offset;
         let start = found.len();
-        let tweak_bytes: [u8; 32] = tweak.to_bytes().into();
+        let tweak_bytes = Zeroizing::new(<[u8; 32]>::from(tweak.to_bytes()));
 
         for candidate in &label_index.ordered_candidates {
             let output_point = base + candidate.point;
@@ -789,7 +795,7 @@ fn scan_outputs_from_label_candidates(
                     label: candidate.label,
                     label_order: candidate.order,
                     output_xonly_pubkey: group.xonly_pubkey,
-                    shared_secret_tweak: Zeroizing::new(tweak_bytes),
+                    shared_secret_tweak: Zeroizing::new(*tweak_bytes),
                 });
             }
             group.remaining = false;
@@ -820,17 +826,16 @@ impl FoundSilentPayment {
     }
 }
 
-/// Scans one consensus-validated transaction. Ineligible transactions return an empty result.
+/// Scans a caller-supplied transaction candidate. This helper does not validate consensus,
+/// transaction inclusion, or prevout authenticity. Validate those separately before treating a
+/// match as confirmed wallet evidence. Ineligible candidates return an empty result.
 pub fn scan_silent_payment_transaction(
     scan_key: &DerivedSecretKey,
     spend_key: &DerivedSecretKey,
     labels: &[u32],
     transaction: &ScanTransaction,
 ) -> Result<Vec<FoundSilentPayment>> {
-    if !transaction.consensus_valid
-        || !transaction.has_taproot_output
-        || transaction.spends_future_segwit
-    {
+    if !transaction.has_taproot_output || transaction.spends_future_segwit {
         return Ok(Vec::new());
     }
     let mut minimum_outpoint: Option<[u8; 36]> = None;
@@ -927,8 +932,7 @@ impl SilentPaymentWatchOnlyScanner {
     }
 
     pub fn scan(&self, transaction: &ScanTransaction) -> Result<Vec<WatchOnlyFoundSilentPayment>> {
-        let Some(tweak_data) = SilentPaymentTweakData::from_validated_transaction(transaction)?
-        else {
+        let Some(tweak_data) = SilentPaymentTweakData::from_transaction(transaction)? else {
             return Ok(Vec::new());
         };
         scan_silent_payment_tweak_data_with_index(
@@ -955,14 +959,15 @@ impl SilentPaymentWatchOnlyScanner {
     }
 }
 
-/// Scans BIP352 outputs using a scan secret and only a public spend key.
+/// Scans a caller-supplied transaction candidate with a scan secret and public spend key.
+/// This helper does not validate consensus, transaction inclusion, or prevout authenticity.
 pub fn scan_silent_payment_transaction_watch_only(
     scan_key: &DerivedSecretKey,
     spend_public: &[u8; 33],
     labels: &[u32],
     transaction: &ScanTransaction,
 ) -> Result<Vec<WatchOnlyFoundSilentPayment>> {
-    let Some(tweak_data) = SilentPaymentTweakData::from_validated_transaction(transaction)? else {
+    let Some(tweak_data) = SilentPaymentTweakData::from_transaction(transaction)? else {
         return Ok(Vec::new());
     };
     let label_index = ScanLabelIndex::new(scan_key, spend_public, labels)?;
@@ -1119,16 +1124,19 @@ fn input_hash(outpoint: &[u8; 36], aggregate_pubkey: &[u8; 33]) -> Result<[u8; 3
     Ok(hash)
 }
 
-fn shared_secret_tweak(shared: &[u8; 33], k: u32) -> Result<Scalar> {
+fn shared_secret_tweak(shared: &[u8; 33], k: u32) -> Result<Zeroizing<Scalar>> {
     let mut data = Zeroizing::new([0u8; 37]);
     data[..33].copy_from_slice(shared);
     data[33..].copy_from_slice(&k.to_be_bytes());
-    let hash = tagged_hash(b"BIP0352/SharedSecret", &data[..]);
+    let hash = Zeroizing::new(tagged_hash(b"BIP0352/SharedSecret", &data[..]));
     strict_scalar(&hash)
 }
 
-fn strict_scalar(bytes: &[u8; 32]) -> Result<Scalar> {
-    let scalar = Option::<Scalar>::from(Scalar::from_repr(FieldBytes::from(*bytes)))
+fn strict_scalar(bytes: &[u8; 32]) -> Result<Zeroizing<Scalar>> {
+    // This covers both public tweaks and BIP352/BIP47 secret-derived tweaks.
+    let field = Zeroizing::new(FieldBytes::from(*bytes));
+    let scalar = Option::<Scalar>::from(Scalar::from_repr(*field))
+        .map(Zeroizing::new)
         .ok_or(PaymentError::InvalidScalar)?;
     if bool::from(scalar.is_zero()) {
         return Err(PaymentError::InvalidScalar);
@@ -1577,7 +1585,7 @@ impl Bip47Wallet {
             .map_err(|_| PaymentError::InvalidKey)?;
         let tweak_bytes = Zeroizing::new(sha256(&shared[1..]));
         let tweak = strict_scalar(&tweak_bytes)?;
-        let point = point_from_sec1(&recipient_public)? + ProjectivePoint::GENERATOR * tweak;
+        let point = point_from_sec1(&recipient_public)? + ProjectivePoint::GENERATOR * *tweak;
         point_to_sec1(point)
     }
 
@@ -1976,7 +1984,7 @@ fn bip32_public_child(
     tweak_bytes.copy_from_slice(&digest[..32]);
     let tweak = strict_scalar(&tweak_bytes)?;
     tweak_bytes.zeroize();
-    let child = point_from_sec1(&parent_public)? + ProjectivePoint::GENERATOR * tweak;
+    let child = point_from_sec1(&parent_public)? + ProjectivePoint::GENERATOR * *tweak;
     point_to_sec1(child)
 }
 

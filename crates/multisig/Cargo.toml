@@ -17,6 +17,12 @@ wallet-keys = {path="../wallet-keys"}
 chain = {path="../chain"}
 wallet-policy = {path="../wallet-policy"}
 sha2 = "0.11"
+aes = "=0.9.4"
+ctr = "=0.10.1"
+getrandom = "0.3"
+pbkdf2 = "0.13"
+hmac = "0.13"
+zeroize = { version = "1.8", features = ["derive"] }
 hex = "0.4"
 thiserror = "2"
 k256 = {version="=0.14.0",features=["arithmetic","ecdsa"]}

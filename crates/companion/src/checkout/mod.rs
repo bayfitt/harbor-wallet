@@ -1,10 +1,12 @@
 //! Watch-only invoice issuance, payment observation, and payer-facing checkout.
 
 mod electrum;
+mod index_readiness;
 mod store;
 mod web;
 
 pub use electrum::{Electrum, HistorySource};
+pub use index_readiness::HistoryReadiness;
 pub use store::{Invoice, Observation, Status, Store};
 
 use std::{
@@ -68,6 +70,15 @@ enum Command {
         /// Loopback TCP, TLS to a domain, or TCP to a Tor onion.
         #[arg(long, value_name = "ELECTRUM_URL")]
         electrum: String,
+        /// rbitcoin CLI executable used to check the local scripthash index watermark.
+        #[arg(long, value_name = "FILE", requires = "rbitcoin_data_dir")]
+        rbitcoin_cli: Option<PathBuf>,
+        /// Datadir for the local rbitcoin node. The CLI must access its RPC socket/token.
+        #[arg(long, value_name = "DIR", requires = "rbitcoin_cli")]
+        rbitcoin_data_dir: Option<PathBuf>,
+        /// Explicitly trust this Electrum server to return complete history through its tip.
+        #[arg(long, conflicts_with_all = ["rbitcoin_cli", "rbitcoin_data_dir"])]
+        trust_electrum_history_completeness: bool,
         #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..=3600))]
         poll_seconds: u64,
     },
@@ -134,6 +145,9 @@ pub fn run(args: Args) -> Result<()> {
         Command::Serve {
             listen,
             electrum,
+            rbitcoin_cli,
+            rbitcoin_data_dir,
+            trust_electrum_history_completeness,
             poll_seconds,
         } => {
             if !listen.ip().is_loopback() {
@@ -141,7 +155,24 @@ pub fn run(args: Args) -> Result<()> {
                     "checkout listener must be loopback. Use an HTTPS reverse proxy.".into(),
                 ));
             }
-            let source = Electrum::open(&electrum, &root)?;
+            let readiness = match (
+                rbitcoin_cli,
+                rbitcoin_data_dir,
+                trust_electrum_history_completeness,
+            ) {
+                (Some(cli), Some(data_dir), false) => HistoryReadiness::LocalRbitcoin {
+                    cli,
+                    data_dir,
+                    network: harbor_net::NAME,
+                },
+                (None, None, true) => HistoryReadiness::ExplicitlyTrusted,
+                _ => {
+                    return Err(CompanionError::Invalid(
+                        "checkout requires local rbitcoin index status or --trust-electrum-history-completeness".into(),
+                    ));
+                }
+            };
+            let source = Electrum::open(&electrum, &root, readiness)?;
             let store = Store::open(&root)?;
             serve(store, listen, source, poll_seconds)?;
         }

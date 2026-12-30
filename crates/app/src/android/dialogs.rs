@@ -61,9 +61,10 @@ pub(super) fn input(
     detail: &str,
     field: &str,
     initial: &str,
-    biometric: bool,
+    biometric_request: Option<i64>,
 ) -> JR<()> {
     if !get(e, a, "dialog", DIALOG)?.is_null() {
+        biometry::cancel(e, a)?;
         dismiss(e, a)?;
     }
     let edit = widget(e, "android/widget/EditText", a)?;
@@ -129,10 +130,24 @@ pub(super) fn input(
         &[i(pad), i(pad / 2), i(pad), i(0)],
     )?;
     activity::add(e, &frame, &edit, -1, -2)?;
-    if biometric {
+    if let Some(request_id) = biometric_request {
         let button = widget(e, "android/widget/Button", a)?;
         activity::label(e, &button, "Use phone authentication")?;
         boolean(e, &button, "setFilterTouchesWhenObscured", true)?;
+        let tag = e
+            .call_static_method(
+                "java/lang/Long",
+                "valueOf",
+                "(J)Ljava/lang/Long;",
+                &[JValue::Long(request_id)],
+            )?
+            .l()?;
+        e.call_method(
+            &button,
+            "setTag",
+            "(Ljava/lang/Object;)V",
+            &[JValue::Object(&tag)],
+        )?;
         let callback = listener(e, "BioAction", a)?;
         e.call_method(
             &button,
@@ -228,11 +243,13 @@ fn handle(e: &mut JNIEnv<'_>, cb: &JObject<'_>, d: &JObject<'_>, button: i32) ->
         if value.is_err() {
             clear(e);
         }
+        biometry::cancel(e, &a)?;
         dismiss(e, &a)?;
         if let Ok(data) = value {
             return render::dispatch(e, &a, 6, 0., 0., data);
         }
     }
+    biometry::cancel(e, &a)?;
     camera::close(e, &a)?;
     dismiss(e, &a)?;
     render::simple(e, &a, 7)
@@ -260,13 +277,17 @@ pub extern "system" fn Java_org_harbor_testnet_Input_onDismiss(e: JNIEnv, cb: JO
 pub extern "system" fn Java_org_harbor_testnet_BioAction_onClick(
     e: JNIEnv,
     cb: JObject,
-    _view: JObject,
+    view: JObject,
 ) {
     invoke(e, "biometric action rejected", |e| {
         let Some(a) = owner(e, &cb)? else {
             return Ok(());
         };
-        biometry::begin(e, &a, "approve".into())
+        let tag = object(e, &view, "getTag", "Ljava/lang/Object;")?;
+        ensure(!tag.is_null())?;
+        let prompt_id = e.call_method(&tag, "longValue", "()J", &[])?.j()?;
+        ensure(prompt_id > 0)?;
+        biometry::begin(e, &a, "approve".into(), Some(prompt_id))
     });
 }
 pub(super) fn copy(e: &mut JNIEnv<'_>, a: &JObject<'_>, value: &str) -> JR<()> {

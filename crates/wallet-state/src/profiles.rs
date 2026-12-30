@@ -469,11 +469,48 @@ mod tests {
         }
     }
 
+    fn create_test_wallet(root: &Path, words: &'static str) -> Session {
+        if crate::EXTERNAL_MAINNET_SIGNER_ONLY {
+            let signer = wallet_keys::restore_mnemonic(words, "").unwrap();
+            let descriptor = signer.account().descriptor(0).unwrap();
+            Session::create(
+                root,
+                Creation::Watch {
+                    descriptor_or_tpub: &descriptor,
+                },
+                PASSWORD,
+            )
+            .unwrap()
+        } else {
+            Session::create(root, software(words), PASSWORD).unwrap()
+        }
+    }
+
+    fn create_test_profile(
+        profiles: &WalletProfiles,
+        words: &'static str,
+    ) -> (WalletProfile, Session) {
+        if crate::EXTERNAL_MAINNET_SIGNER_ONLY {
+            let signer = wallet_keys::restore_mnemonic(words, "").unwrap();
+            let descriptor = signer.account().descriptor(0).unwrap();
+            profiles
+                .create_profile(
+                    Creation::Watch {
+                        descriptor_or_tpub: &descriptor,
+                    },
+                    PASSWORD,
+                )
+                .unwrap()
+        } else {
+            profiles.create_profile(software(words), PASSWORD).unwrap()
+        }
+    }
+
     #[test]
     fn legacy_default_reopens_at_its_original_path() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let original = Session::create(root, software(WORDS_ONE), PASSWORD).unwrap();
+        let original = create_test_wallet(root, WORDS_ONE);
         let account = original.book().descriptor.clone();
         let before = fs::read(root.join("harbor.wallet")).unwrap();
         drop(original);
@@ -500,14 +537,12 @@ mod tests {
     fn additional_profiles_are_private_independent_and_selectable() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let default = Session::create(root, software(WORDS_ONE), PASSWORD).unwrap();
+        let default = create_test_wallet(root, WORDS_ONE);
         let default_descriptor = default.book().descriptor.clone();
         drop(default);
 
         let profiles = WalletProfiles::new(root);
-        let (profile, mut additional) = profiles
-            .create_profile(software(WORDS_TWO), PASSWORD)
-            .unwrap();
+        let (profile, mut additional) = create_test_profile(&profiles, WORDS_TWO);
         let additional_descriptor = additional.book().descriptor.clone();
         assert!(!profile.is_default);
         assert_eq!(profile.id.len(), 32);
@@ -559,7 +594,7 @@ mod tests {
     fn invalid_paths_and_stale_profiles_fail_closed_without_deleting_state() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let default = Session::create(root, software(WORDS_ONE), PASSWORD).unwrap();
+        let default = create_test_wallet(root, WORDS_ONE);
         let default_bytes = default.encrypted_backup().unwrap();
         drop(default);
         let profiles = WalletProfiles::new(root);
@@ -595,13 +630,11 @@ mod tests {
     fn network_mismatch_and_stale_selection_are_preserved_not_repaired() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let default = Session::create(root, software(WORDS_ONE), PASSWORD).unwrap();
+        let default = create_test_wallet(root, WORDS_ONE);
         let default_bytes = default.encrypted_backup().unwrap();
         drop(default);
         let profiles = WalletProfiles::new(root);
-        let (profile, session) = profiles
-            .create_profile(software(WORDS_TWO), PASSWORD)
-            .unwrap();
+        let (profile, session) = create_test_profile(&profiles, WORDS_TWO);
         let wallet_bytes = session.encrypted_backup().unwrap();
         drop(session);
         let additional_path = profiles.path(&profile.id).unwrap();

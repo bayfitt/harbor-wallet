@@ -22,6 +22,7 @@ EXCLUDED_COMPONENTS = {
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
+    ".tmp",
 }
 EXCLUDED_SUFFIXES = {
     ".aab",
@@ -36,6 +37,8 @@ EXCLUDED_SUFFIXES = {
     ".onion",
     ".p12",
     ".pass",
+    ".pem",
+    ".private.new",
     ".qr-backup",
     ".secret",
     ".secrets",
@@ -49,12 +52,23 @@ EXCLUDED_SUFFIXES = {
 def excluded(relative: Path) -> bool:
     if any(part in EXCLUDED_COMPONENTS for part in relative.parts):
         return True
+    # Arti's isolated compatibility workspace intentionally omits nested
+    # crate lockfiles. The parent Harbor workspace lockfile remains an input.
+    if relative.parts[:2] == ("ports", "arti") and relative.name == "Cargo.lock":
+        return True
+    # These are ignored local build/research artifacts, not source inputs.
+    if relative.parts == ("result",) or relative.name.startswith(".result"):
+        return True
     # These are generated outputs from the offline managed compatibility oracle,
     # already ignored by the repository's /qa/**/{bin,obj}/ rules. Keep them out
     # of build provenance so a local .NET run cannot silently change the source ID.
     if relative.parts[:1] == ("qa",) and any(
         part in {"bin", "obj"} for part in relative.parts[1:]
     ):
+        return True
+    # This ignored local route configuration can contain private peer names or
+    # endpoints. It must never affect a public source digest or build archive.
+    if relative.parts == ("app-routes.json",):
         return True
     name = relative.name
     if name == ".env" or name.startswith(".env."):

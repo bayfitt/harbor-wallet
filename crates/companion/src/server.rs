@@ -1554,6 +1554,49 @@ mod tests {
         )
         .unwrap();
 
+        // Standalone operator-issued legacy invitations remain compatible
+        // with their own tenant API. App-managed peers use explicit grants;
+        // those grants are checked separately in the HostedStore policy tests.
+        let protected_path = "/v1/tenant/status";
+        let protected_nonce = hex::encode([11u8; 16]);
+        let protected_signature = crate::sign_tenant_request(
+            &phone,
+            "tenant-a",
+            "GET",
+            protected_path,
+            &[],
+            &protected_nonce,
+        )
+        .unwrap();
+        let mut protected_headers = BTreeMap::new();
+        protected_headers.insert("x-companion-tenant".into(), "tenant-a".into());
+        protected_headers.insert("x-companion-nonce".into(), protected_nonce.clone());
+        protected_headers.insert("x-companion-signature".into(), protected_signature);
+        let protected_response = handle_tenant(
+            &hosted,
+            Request {
+                method: "GET".into(),
+                path: protected_path.into(),
+                headers: protected_headers,
+                body: Vec::new(),
+            },
+            false,
+            None,
+        );
+        assert_eq!(protected_response.status, 200);
+        let protected_response_signature = &protected_response.headers[0].1;
+        crate::verify_tenant_response(
+            &invite.server_pubkey_hex,
+            "tenant-a",
+            "GET",
+            protected_path,
+            &protected_nonce,
+            protected_response.status,
+            &protected_response.body,
+            protected_response_signature,
+        )
+        .unwrap();
+
         headers.insert("authorization".into(), format!("Bearer {admin_token}"));
         let admin_response = handle_admin(
             &hosted,

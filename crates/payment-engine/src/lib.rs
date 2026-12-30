@@ -192,7 +192,11 @@ pub fn watch_only_scanner_from_wallet(
         .map_err(PaymentEngineError::PrivatePayments)
 }
 
-/// Scans one consensus-validated transaction for this wallet's BIP352 outputs.
+/// Scans a caller-supplied transaction candidate for this wallet's BIP352 outputs.
+///
+/// This helper does not validate consensus, transaction inclusion, or prevout authenticity.
+/// Treat the result as a candidate match; credit confirmed wallet value only after binding it to
+/// an output in a block accepted by Harbor's validated-block path.
 pub fn scan_silent_payment_transaction(
     scanner: &SilentPaymentWatchOnlyScanner,
     transaction: &ScanTransaction,
@@ -372,7 +376,6 @@ mod tests {
         assert!(
             scanner
                 .scan(&ScanTransaction {
-                    consensus_valid: false,
                     has_taproot_output: true,
                     spends_future_segwit: false,
                     inputs: vec![],
@@ -421,7 +424,6 @@ mod tests {
         let online_keys = SilentPaymentKeys::from_wallet(&wallet, 0).unwrap();
         let scanner = online_keys.into_watch_only_scanner(Vec::new()).unwrap();
         let transaction = ScanTransaction {
-            consensus_valid: true,
             has_taproot_output: true,
             spends_future_segwit: false,
             inputs: vec![

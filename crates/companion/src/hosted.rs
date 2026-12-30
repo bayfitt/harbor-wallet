@@ -1315,12 +1315,18 @@ impl HostedStore {
             .get(tenant)
             .filter(|t| t.info.active)
             .ok_or(CompanionError::Unauthorized)?;
-        if let Some(member) = &runtime.member
-            && !member.policy.grants.has(p)
-        {
-            return Err(CompanionError::Unauthorized);
+        match &runtime.member {
+            Some(member) if member.policy.grants.has(p) => Ok(()),
+            Some(_) => Err(CompanionError::Unauthorized),
+            // Owner app records and standalone operator-issued legacy
+            // invitations predate app-broker grants. The latter are scoped to
+            // their own tenant and are not owner-managed peers. App-managed
+            // peers must always have a member policy; never infer grants for
+            // a memberless record attached to an owner.
+            None if runtime.owner => Ok(()),
+            None if runtime.owner_scope.is_none() => Ok(()),
+            None => Err(CompanionError::Unauthorized),
         }
-        Ok(())
     }
 
     pub fn revoke_tenant(&mut self, tenant_id: &str) -> Result<()> {
@@ -1898,6 +1904,11 @@ mod tests {
         )
         .unwrap();
         assert!(hosted.claim_tenant(valid).unwrap().owner);
+        assert!(
+            hosted
+                .require_permission("owner-device", harbor_control::Permission::Status)
+                .is_ok()
+        );
     }
 
     #[test]

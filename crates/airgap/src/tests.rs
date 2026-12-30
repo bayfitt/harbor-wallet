@@ -84,6 +84,80 @@ fn camera_plane_and_payment_uri_guardrails() {
     assert!(decode(512, 512, &[0; 12]).is_none());
 }
 
+#[test]
+fn emulator_camera_crop_decodes_an_active_profile_bip21_fixture() {
+    let address = address();
+    let uri = format!("bitcoin:{address}?amount=0.00001234");
+    let code = QrCode::new(uri.as_bytes()).unwrap();
+    let border = 4;
+    let modules = code.width() + 2 * border;
+    let scale = 420 / modules;
+    let side = scale * modules;
+    let (x0, y0) = (80, 20);
+    assert!(x0 + side <= 640 && y0 + side <= 480);
+
+    let mut source = vec![255; 1280 * 960];
+    for y in 0..code.width() {
+        for x in 0..code.width() {
+            if code[(x, y)] == Color::Dark {
+                for dy in 0..scale {
+                    let row = (y0 + (y + border) * scale + dy) * 1280;
+                    let start = row + x0 + (x + border) * scale;
+                    source[start..start + scale].fill(0);
+                }
+            }
+        }
+    }
+    let (rows, trailing) = source.as_chunks::<1280>();
+    assert!(trailing.is_empty());
+    let cropped: Vec<_> = rows
+        .iter()
+        .take(480)
+        .flat_map(|row| row[..640].iter().copied())
+        .collect();
+    let decoded = decode(640, 480, &cropped).expect("the emulator crop contains the full QR");
+    assert_eq!(decoded, uri.as_bytes());
+    let mut reader = Reader::new(Kind::Payment);
+    let Some(Payload::Payment(recipient)) = reader.receive(&decoded).unwrap() else {
+        panic!("public BIP21 fixture did not decode as a payment");
+    };
+    assert_eq!(recipient.address, address);
+    assert_eq!(recipient.sats, Some(1_234));
+}
+
+#[test]
+fn unencrypted_bsms_round_one_qr_imports_only_the_verified_xpub() {
+    let signer = wallet_keys::restore_electrum_multisig_mnemonic(
+        "snow nest raise royal more walk demise rotate smooth spirit canyon gun",
+        "",
+    )
+    .unwrap();
+    let record = multisig::BsmsKeyRecord::create(
+        &signer,
+        &multisig::BsmsToken::no_encryption(),
+        "Airgap test cosigner",
+        true,
+    )
+    .unwrap()
+    .export()
+    .unwrap();
+    let frame = round_trip(record.as_bytes());
+    let Some(Payload::Cosigner(key)) = Reader::new(Kind::Cosigner).receive(&frame).unwrap() else {
+        panic!("verified BSMS key record did not decode as a cosigner")
+    };
+    assert_eq!(
+        multisig::account(&key).unwrap().account_xpub(),
+        signer.account_xpub()
+    );
+
+    let tampered = record.replace("Airgap test cosigner", "Changed cosigner");
+    assert!(
+        Reader::new(Kind::Cosigner)
+            .receive(tampered.as_bytes())
+            .is_err()
+    );
+}
+
 fn psbt() -> Vec<u8> {
     let mut tx = vec![2, 0, 0, 0, 1];
     tx.extend([7; 32]);

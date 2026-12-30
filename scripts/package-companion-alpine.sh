@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 if [[ $# -lt 2 || $# -gt 5 ]]; then
-  echo "Use package-companion-alpine.sh NETWORK ARTIFACT_DIRECTORY [OUTPUT_DIRECTORY] [--oci-archive PRIVATE_ARCHIVE]" >&2
+  echo "Use package-companion-alpine.sh NETWORK ARTIFACT_DIRECTORY [OUTPUT_DIRECTORY] [--docker-archive PRIVATE_ARCHIVE]" >&2
   exit 2
 fi
 
@@ -16,15 +16,15 @@ out_arg=${3:-"$repo/.local/companion-alpine-$network/package"}
 [[ "$out_arg" == /* ]] || out_arg="$repo/$out_arg"
 out_parent=$(realpath -m "$(dirname "$out_arg")")
 out="$out_parent/$(basename "$out_arg")"
-oci_archive=
+image_archive=
 if [[ $# -gt 3 ]]; then
-  [[ $# == 5 && $4 == --oci-archive ]] || { echo "Expected --oci-archive PRIVATE_ARCHIVE" >&2; exit 2; }
-  command -v podman >/dev/null || { echo "Podman is required for OCI archive output" >&2; exit 2; }
-  oci_arg=$5
-  [[ "$oci_arg" == /* ]] || oci_arg="$repo/$oci_arg"
-  oci_parent=$(realpath -m "$(dirname "$oci_arg")")
-  oci_archive="$oci_parent/$(basename "$5")"
-  [[ ! -e "$oci_archive" && ! -L "$oci_archive" ]] || { echo "OCI archive already exists" >&2; exit 2; }
+  [[ $# == 5 && $4 == --docker-archive ]] || { echo "Expected --docker-archive PRIVATE_ARCHIVE" >&2; exit 2; }
+  command -v podman >/dev/null || { echo "Podman is required for Docker-compatible archive output" >&2; exit 2; }
+  archive_arg=$5
+  [[ "$archive_arg" == /* ]] || archive_arg="$repo/$archive_arg"
+  archive_parent=$(realpath -m "$(dirname "$archive_arg")")
+  image_archive="$archive_parent/$(basename "$5")"
+  [[ ! -e "$image_archive" && ! -L "$image_archive" ]] || { echo "Image archive already exists" >&2; exit 2; }
 fi
 
 [[ -d "$artifacts" && ! -L "$artifacts" ]] || { echo "Artifact directory must be a real directory" >&2; exit 2; }
@@ -74,7 +74,7 @@ for name in companion harbor-onion harbor-publish; do
   fi
 done
 
-mkdir -m 700 -p "$out/bin" "$out/share"
+mkdir -m 700 -p "$out/bin" "$out/share/licenses"
 install -m 755 "$artifacts/companion" "$out/bin/companion"
 install -m 755 "$artifacts/harbor-onion" "$out/bin/harbor-onion"
 install -m 755 "$artifacts/harbor-publish" "$out/bin/harbor-publish"
@@ -82,25 +82,36 @@ install -m 755 "$repo/deploy/alpine/entrypoint.sh" "$out/entrypoint.sh"
 install -m 644 "$repo/deploy/alpine/Containerfile" "$out/Dockerfile"
 install -m 644 "$artifacts/report.json" "$out/share/build-report.json"
 install -m 644 "$repo/LICENSE" "$out/share/LICENSE"
+install -m 644 "$repo/ports/headscale_mini/LICENSE" "$out/share/licenses/headscale-mini-mit.txt"
+install -m 644 "$repo/docs/third-party-licenses.html" "$out/share/licenses/third-party-licenses.html"
+install -m 644 "$repo/docs/LicenseRef-Slint-Royalty-free-2.0.md" \
+  "$out/share/licenses/LicenseRef-Slint-Royalty-free-2.0.md"
+cmp -s "$repo/ports/headscale_mini/LICENSE" "$out/share/licenses/headscale-mini-mit.txt" || {
+  echo 'Headscale Mini MIT notice was not copied byte-for-byte' >&2
+  exit 2
+}
 printf '%s\n' "$network" > "$out/network"
 chmod 644 "$out/network"
 
 (
   cd "$out"
-  sha256sum Dockerfile entrypoint.sh network bin/companion bin/harbor-onion bin/harbor-publish share/build-report.json share/LICENSE > SHA256SUMS
+  sha256sum Dockerfile entrypoint.sh network bin/companion bin/harbor-onion bin/harbor-publish \
+    share/build-report.json share/LICENSE share/licenses/third-party-licenses.html \
+    share/licenses/LicenseRef-Slint-Royalty-free-2.0.md \
+    share/licenses/headscale-mini-mit.txt > SHA256SUMS
 )
 chmod 644 "$out/SHA256SUMS"
 echo "Created private Alpine build context: $out"
 
-if [[ -n "$oci_archive" ]]; then
+if [[ -n "$image_archive" ]]; then
   image="localhost/harbor-companion:$network"
-  podman build --pull=missing --timestamp 1704067200 --file "$out/Dockerfile" --tag "$image" "$out"
-  mkdir -m 700 -p "$(dirname "$oci_archive")"
-  staging=$(mktemp -d "$(dirname "$oci_archive")/.harbor-oci.XXXXXXXX")
+  podman build --format docker --pull=missing --timestamp 1704067200 --file "$out/Dockerfile" --tag "$image" "$out"
+  mkdir -m 700 -p "$(dirname "$image_archive")"
+  staging=$(mktemp -d "$(dirname "$image_archive")/.harbor-image.XXXXXXXX")
   trap 'rm -rf -- "$staging"' EXIT
-  podman save --format oci-archive --output "$staging/image.tar" "$image"
+  podman save --format docker-archive --output "$staging/image.tar" "$image"
   chmod 600 "$staging/image.tar"
-  mv -T --no-clobber "$staging/image.tar" "$oci_archive"
-  [[ ! -e "$staging/image.tar" ]] || { echo "OCI archive already exists" >&2; exit 2; }
-  printf 'Created OCI archive %s\n' "$oci_archive"
+  mv -T --no-clobber "$staging/image.tar" "$image_archive"
+  [[ ! -e "$staging/image.tar" ]] || { echo "Image archive already exists" >&2; exit 2; }
+  printf 'Created Docker-compatible archive %s\n' "$image_archive"
 fi

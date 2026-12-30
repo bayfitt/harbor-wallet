@@ -34,6 +34,31 @@ const ACCOUNT_PATH: [u32; 3] = [84 | HARDENED, harbor_net::COIN_TYPE | HARDENED,
 const ELECTRUM_SINGLE_PATH: [u32; 1] = [HARDENED];
 const ELECTRUM_MULTISIG_PATH: [u32; 1] = [1 | HARDENED];
 
+fn bip84_account_path(account_index: u32) -> Result<[u32; 3]> {
+    if account_index & HARDENED != 0 {
+        return Err(WalletError::InvalidDerivation);
+    }
+    Ok([
+        84 | HARDENED,
+        harbor_net::COIN_TYPE | HARDENED,
+        account_index | HARDENED,
+    ])
+}
+
+fn is_bip84_account_path(path: &[u32]) -> bool {
+    path.len() == 3
+        && path[0] == (84 | HARDENED)
+        && path[1] == (harbor_net::COIN_TYPE | HARDENED)
+        && (path[2] & HARDENED) != 0
+}
+
+fn bip84_path_from_xpub(xpub: &ExtendedPublicKey) -> Result<Vec<u32>> {
+    if xpub.version != ACTIVE_XPUB || xpub.depth != 3 || xpub.child_number & HARDENED == 0 {
+        return Err(WalletError::InvalidExtendedKey);
+    }
+    Ok(bip84_account_path(xpub.child_number & !HARDENED)?.to_vec())
+}
+
 const ELECTRUM_WORDS: &str = include_str!("electrum_english.txt");
 
 struct ExtendedPrivateKey {
@@ -143,7 +168,7 @@ impl ExtendedPrivateKey {
         left.copy_from_slice(&digest[..32]);
         let tweak = scalar_from_bytes(&left).ok_or(WalletError::InvalidDerivation)?;
         let parent = scalar_from_bytes(&self.key).ok_or(WalletError::InvalidSeed)?;
-        let child = parent + tweak;
+        let child = Zeroizing::new(*parent + *tweak);
         if bool::from(child.is_zero()) {
             return Err(WalletError::InvalidDerivation);
         }
@@ -195,7 +220,7 @@ impl ExtendedPublicKey {
         left.copy_from_slice(&digest[..32]);
         let tweak = scalar_from_bytes(&left).ok_or(WalletError::InvalidDerivation)?;
         let parent = parse_public_key(&self.public_key)?;
-        let child = ProjectivePoint::from(parent) + ProjectivePoint::GENERATOR * tweak;
+        let child = ProjectivePoint::from(parent) + ProjectivePoint::GENERATOR * *tweak;
         if bool::from(child.is_identity()) {
             return Err(WalletError::InvalidDerivation);
         }
@@ -259,13 +284,11 @@ impl Account {
     /// follows the selected profile and is not necessarily a testnet `tpub`.
     pub fn from_tpub(tpub: &str) -> Result<Self> {
         let xpub = ExtendedPublicKey::parse(tpub)?;
-        if xpub.version != ACTIVE_XPUB || xpub.depth != 3 || xpub.child_number != HARDENED {
-            return Err(WalletError::InvalidExtendedKey);
-        }
+        let derivation_path = bip84_path_from_xpub(&xpub)?;
         Ok(Self {
             xpub,
             master_fingerprint: None,
-            derivation_path: ACCOUNT_PATH.to_vec(),
+            derivation_path,
         })
     }
 
@@ -320,6 +343,15 @@ impl Account {
     /// Alias for the BIP32 master fingerprint when one is known.
     pub fn fingerprint(&self) -> Option<[u8; 4]> {
         self.master_fingerprint
+    }
+
+    /// Returns the BIP84 account number, or `None` for the native Electrum account path.
+    pub fn account_index(&self) -> Option<u32> {
+        if is_bip84_account_path(&self.derivation_path) {
+            Some(self.derivation_path[2] & !HARDENED)
+        } else {
+            None
+        }
     }
 
     /// Returns the Electrum single-sig SegWit versioned account key (`vpub`).
@@ -419,13 +451,13 @@ impl Account {
             (ACTIVE_XPUB, Some(path)) if path == ELECTRUM_SINGLE_PATH => {
                 ELECTRUM_SINGLE_PATH.to_vec()
             }
-            (ACTIVE_XPUB, Some(path)) if path == ACCOUNT_PATH => ACCOUNT_PATH.to_vec(),
+            (ACTIVE_XPUB, Some(path)) if is_bip84_account_path(path) => path.to_vec(),
             (ACTIVE_XPUB, None)
                 if xpub.depth == 1 && xpub.child_number == ELECTRUM_SINGLE_PATH[0] =>
             {
                 ELECTRUM_SINGLE_PATH.to_vec()
             }
-            (ACTIVE_XPUB, None) => ACCOUNT_PATH.to_vec(),
+            (ACTIVE_XPUB, None) => bip84_path_from_xpub(&xpub)?,
             (ACTIVE_VPUB, Some(path)) if path == ELECTRUM_SINGLE_PATH => {
                 ELECTRUM_SINGLE_PATH.to_vec()
             }
@@ -490,6 +522,31 @@ impl WatchOnly {
 impl SigningWallet {
     pub fn account(&self) -> &Account {
         &self.account
+    }
+
+    /// Returns a signer for another BIP84 account derived from the same BIP39 root.
+    ///
+    /// Electrum seed wallets use their own account path and cannot be reinterpreted as BIP84.
+    /// Account numbers are unhardened API values and are hardened exactly once in the BIP32 path.
+    pub fn account_at(&self, account_index: u32) -> Result<Self> {
+        if !is_bip84_account_path(&self.account.derivation_path) {
+            return Err(WalletError::InvalidDerivation);
+        }
+        let derivation_path = bip84_account_path(account_index)?;
+        let mut account_private = self.master_private.duplicate();
+        for index in derivation_path {
+            account_private = account_private.child(index)?;
+        }
+        let account = Account {
+            xpub: account_private.public(ACTIVE_XPUB)?,
+            master_fingerprint: self.account.master_fingerprint,
+            derivation_path: derivation_path.to_vec(),
+        };
+        Ok(Self {
+            account,
+            account_private,
+            master_private: self.master_private.duplicate(),
+        })
     }
 
     pub fn account_xpub(&self) -> String {
@@ -571,14 +628,14 @@ impl DerivedSecretKey {
         if bool::from(scalar.is_zero()) {
             return Err(WalletError::InvalidSeed);
         }
-        let point = ProjectivePoint::from(parse_public_key(public_key)?) * scalar;
-        Ok(Zeroizing::new(encode_public_key(point)?))
+        let point = Zeroizing::new(ProjectivePoint::from(parse_public_key(public_key)?) * *scalar);
+        Ok(Zeroizing::new(encode_public_key(*point)?))
     }
 
     pub fn add_scalar(&self, tweak_bytes: &[u8; 32]) -> Result<Self> {
         let tweak = scalar_from_bytes(tweak_bytes).ok_or(WalletError::InvalidDerivation)?;
         let secret = scalar_from_bytes(&self.key).ok_or(WalletError::InvalidSeed)?;
-        let child = secret + tweak;
+        let child = Zeroizing::new(*secret + *tweak);
         if bool::from(tweak.is_zero()) || bool::from(child.is_zero()) {
             return Err(WalletError::InvalidDerivation);
         }
@@ -591,7 +648,7 @@ impl DerivedSecretKey {
         let multiplier =
             scalar_from_bytes(multiplier_bytes).ok_or(WalletError::InvalidDerivation)?;
         let secret = scalar_from_bytes(&self.key).ok_or(WalletError::InvalidSeed)?;
-        let child = secret * multiplier;
+        let child = Zeroizing::new(*secret * *multiplier);
         if bool::from(multiplier.is_zero()) || bool::from(child.is_zero()) {
             return Err(WalletError::InvalidDerivation);
         }
@@ -603,7 +660,7 @@ impl DerivedSecretKey {
     pub fn combine(&self, other: &Self) -> Result<Self> {
         let left = scalar_from_bytes(&self.key).ok_or(WalletError::InvalidSeed)?;
         let right = scalar_from_bytes(&other.key).ok_or(WalletError::InvalidSeed)?;
-        let combined = left + right;
+        let combined = Zeroizing::new(*left + *right);
         if bool::from(combined.is_zero()) {
             return Err(WalletError::InvalidDerivation);
         }
@@ -621,7 +678,7 @@ impl DerivedSecretKey {
         }
         let scalar = scalar_from_bytes(&self.key).ok_or(WalletError::InvalidSeed)?;
         Ok(Self {
-            key: Zeroizing::new(<[u8; 32]>::from((-scalar).to_bytes())),
+            key: Zeroizing::new(<[u8; 32]>::from((-*scalar).to_bytes())),
         })
     }
 
@@ -638,7 +695,7 @@ impl DerivedSecretKey {
         spend_key.add_scalar(&tweak)
     }
 
-    fn silent_payment_label_tweak_scalar(&self, label: u32) -> Result<Scalar> {
+    fn silent_payment_label_tweak_scalar(&self, label: u32) -> Result<Zeroizing<Scalar>> {
         let mut material = Zeroizing::new([0u8; 36]);
         material[..32].copy_from_slice(&self.key[..]);
         material[32..].copy_from_slice(&label.to_be_bytes());
@@ -674,11 +731,34 @@ impl DerivedSecretKey {
     /// Signs a Taproot key-path message digest using BIP340 Schnorr over the x-only key.
     /// The Schnorr implementation normalizes the secret scalar to the even-Y representative.
     pub fn sign_schnorr_digest(&self, digest: [u8; 32]) -> Result<[u8; 64]> {
-        let field = FieldBytes::from(*self.key);
+        self.sign_schnorr_digest_with_random_source(digest, |aux_rand| {
+            getrandom::fill(aux_rand).map_err(|_| WalletError::RandomFailure)
+        })
+    }
+
+    fn sign_schnorr_digest_with_random_source<F>(
+        &self,
+        digest: [u8; 32],
+        mut fill_aux_rand: F,
+    ) -> Result<[u8; 64]>
+    where
+        F: FnMut(&mut [u8; 32]) -> Result<()>,
+    {
+        let mut aux_rand = Zeroizing::new([0u8; 32]);
+        fill_aux_rand(&mut aux_rand)?;
+        self.sign_schnorr_digest_with_aux_rand(digest, &aux_rand)
+    }
+
+    fn sign_schnorr_digest_with_aux_rand(
+        &self,
+        digest: [u8; 32],
+        aux_rand: &[u8; 32],
+    ) -> Result<[u8; 64]> {
+        let field = Zeroizing::new(FieldBytes::from(*self.key));
         let signing_key =
             k256::schnorr::SigningKey::from_bytes(&field).map_err(|_| WalletError::InvalidSeed)?;
         let signature = signing_key
-            .sign_prehash(&digest)
+            .sign_raw(&digest, aux_rand)
             .map_err(|_| WalletError::CryptoFailure)?;
         Ok(signature.to_bytes())
     }
@@ -725,6 +805,15 @@ impl ElectrumMultisigKeystore {
         self.account.master_fingerprint
     }
 
+    /// Returns this account node's compressed public key.
+    ///
+    /// This is useful for BIP-322 proof-of-control messages associated with the account xpub.
+    pub(crate) fn bsms_account_secret(&self) -> DerivedSecretKey {
+        DerivedSecretKey {
+            key: Zeroizing::new(*self.account_private.key),
+        }
+    }
+
     /// Derives a non-hardened Electrum multisig branch and address index from m/1'.
     pub fn derive_public_key(&self, branch: u32, index: u32) -> Result<[u8; 33]> {
         self.account.derive_public_key(branch, index)
@@ -742,6 +831,11 @@ impl ElectrumMultisigKeystore {
 }
 
 impl ElectrumMultisigAccount {
+    /// Compressed public key stored in this extended public key node.
+    pub fn public_key_sec1(&self) -> [u8; 33] {
+        self.xpub.public_key
+    }
+
     pub fn account_xpub(&self) -> String {
         self.xpub.serialize_with_version(ACTIVE_XPUB)
     }
@@ -935,8 +1029,11 @@ pub fn restore_bip48_multisig_mnemonic(
     })
 }
 
-fn scalar_from_bytes(bytes: &[u8; 32]) -> Option<Scalar> {
-    Option::<Scalar>::from(Scalar::from_repr(FieldBytes::from(*bytes)))
+fn scalar_from_bytes(bytes: &[u8; 32]) -> Option<Zeroizing<Scalar>> {
+    // k256::Scalar implements DefaultIsZeroes, so Zeroizing clears this explicit
+    // parsed scalar storage on drop, including invalid-derivation exits.
+    let field = Zeroizing::new(FieldBytes::from(*bytes));
+    Option::<Scalar>::from(Scalar::from_repr(*field)).map(Zeroizing::new)
 }
 
 pub(crate) fn public_key_from_secret(bytes: &[u8; 32]) -> Result<([u8; 33], ProjectivePoint)> {
@@ -944,7 +1041,7 @@ pub(crate) fn public_key_from_secret(bytes: &[u8; 32]) -> Result<([u8; 33], Proj
     if bool::from(scalar.is_zero()) {
         return Err(WalletError::InvalidSeed);
     }
-    let point = ProjectivePoint::GENERATOR * scalar;
+    let point = ProjectivePoint::GENERATOR * *scalar;
     Ok((encode_public_key(point)?, point))
 }
 
@@ -1216,8 +1313,9 @@ fn increment_big_endian(value: &mut [u8; 17]) {
 }
 
 fn sign_digest_with_secret(secret: &[u8; 32], digest: &[u8; 32]) -> Result<[u8; 64]> {
+    let field = Zeroizing::new(FieldBytes::from(*secret));
     let signing_key =
-        k256::ecdsa::SigningKey::from_bytes(secret.into()).map_err(|_| WalletError::InvalidSeed)?;
+        k256::ecdsa::SigningKey::from_bytes(&field).map_err(|_| WalletError::InvalidSeed)?;
     let signature: k256::ecdsa::Signature = signing_key
         .sign_prehash(digest)
         .map_err(|_| WalletError::CryptoFailure)?;
@@ -1237,7 +1335,7 @@ fn tagged_hash(tag: &[u8], data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoding::hex_encode;
+    use crate::encoding::{hex_decode_32, hex_encode};
 
     const VECTOR_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
@@ -1267,21 +1365,111 @@ mod tests {
     }
 
     #[test]
-    fn bip340_signing_matches_official_vector_zero() {
+    fn bip340_signing_matches_official_vectors_zero_through_three() {
+        // Published signing vectors 0-3 from BIP340's test-vectors.csv.
+        // Deterministic auxiliary input is confined to this private test helper.
+        let vectors = [
+            (
+                "0000000000000000000000000000000000000000000000000000000000000003",
+                "F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                concat!(
+                    "E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA8215",
+                    "25F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0"
+                ),
+            ),
+            (
+                "B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF",
+                "DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659",
+                "0000000000000000000000000000000000000000000000000000000000000001",
+                "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+                concat!(
+                    "6896BD60EEAE296DB48A229FF71DFE071BDE413E6D43F917DC8DCF8C78DE3341",
+                    "8906D11AC976ABCCB20B091292BFF4EA897EFCB639EA871CFA95F6DE339E4B0A"
+                ),
+            ),
+            (
+                "C90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B14E5C9",
+                "DD308AFEC5777E13121FA72B9CC1B7CC0139715309B086C960E18FD969774EB8",
+                "C87AA53824B4D7AE2EB035A2B5BBBCCC080E76CDC6D1692C4B0B62D798E6D906",
+                "7E2D58D8B3BCDF1ABADEC7829054F90DDA9805AAB56C77333024B9D0A508B75C",
+                concat!(
+                    "5831AAEED7B44BB74E5EAB94BA9D4294C49BCF2A60728D8B4C200F50DD313C1B",
+                    "AB745879A5AD954A72C45A91C3A51D3C7ADEA98D82F8481E0E1E03674A6F3FB7"
+                ),
+            ),
+            (
+                "0B432B2677937381AEF05BB02A66ECD012773062CF3FA2549E44F58ED2401710",
+                "25D1DFF95105F5253C4022F628A996AD3A0D95FBF21D468A1B33F8C160D8F517",
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                concat!(
+                    "7EB0509757E246F19449885651611CB965ECC1A187DD51B64FDA1EDC9637D5EC",
+                    "97582B9CB13DB3933705B32BA982AF5AF25FD78881EBB32771FC5922EFC66EA3"
+                ),
+            ),
+        ];
+
+        for (secret_hex, public_hex, aux_hex, message_hex, signature_hex) in vectors {
+            let secret = hex_decode_32(secret_hex).unwrap();
+            let expected_public = hex_decode_32(public_hex).unwrap();
+            let aux_rand = hex_decode_32(aux_hex).unwrap();
+            let message = hex_decode_32(message_hex).unwrap();
+            let expected_signature: [u8; 64] =
+                hex::decode(signature_hex).unwrap().try_into().unwrap();
+            let key = DerivedSecretKey::from_zeroizing_bytes(Zeroizing::new(secret)).unwrap();
+
+            assert_eq!(key.xonly_public_key().unwrap().0, expected_public);
+            assert_eq!(
+                key.sign_schnorr_digest_with_aux_rand(message, &aux_rand)
+                    .unwrap(),
+                expected_signature
+            );
+        }
+    }
+
+    #[test]
+    fn bip340_signing_uses_os_aux_randomness_and_returns_verifiable_signatures() {
+        use k256::schnorr::signature::hazmat::PrehashVerifier;
+
         let mut secret = [0u8; 32];
         secret[31] = 3;
         let key = DerivedSecretKey::from_zeroizing_bytes(Zeroizing::new(secret)).unwrap();
-        let (xonly, _) = key.xonly_public_key().unwrap();
-        assert_eq!(
-            hex_encode(&xonly),
-            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+        let xonly = key.xonly_public_key().unwrap().0;
+        let xonly_field = FieldBytes::from(xonly);
+        let verifying_key = k256::schnorr::VerifyingKey::from_bytes(&xonly_field).unwrap();
+        let message = [0x5a; 32];
+
+        let first = key.sign_schnorr_digest(message).unwrap();
+        let second = key.sign_schnorr_digest(message).unwrap();
+        assert_ne!(
+            first, second,
+            "fresh OS auxiliary randomness should vary signatures"
         );
+
+        for signature in [first, second] {
+            let signature = k256::schnorr::Signature::from_bytes(&signature).unwrap();
+            verifying_key.verify_prehash(&message, &signature).unwrap();
+        }
+    }
+
+    #[test]
+    fn bip340_signing_fails_closed_when_os_randomness_is_unavailable() {
+        let mut secret = [0u8; 32];
+        secret[31] = 3;
+        let key = DerivedSecretKey::from_zeroizing_bytes(Zeroizing::new(secret)).unwrap();
+        let mut calls = 0;
+
+        let result = key.sign_schnorr_digest_with_random_source([0; 32], |_aux_rand| {
+            calls += 1;
+            Err(WalletError::RandomFailure)
+        });
+
+        assert_eq!(result, Err(WalletError::RandomFailure));
         assert_eq!(
-            hex_encode(&key.sign_schnorr_digest([0; 32]).unwrap()),
-            concat!(
-                "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215",
-                "25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0"
-            )
+            calls, 1,
+            "entropy failure must not trigger a zero-aux fallback"
         );
     }
 
@@ -1313,6 +1501,92 @@ mod tests {
             wallet.account().master_fingerprint()
         );
         assert!(Account::from_descriptor(&external.replace("#", "#0")).is_err());
+    }
+
+    #[test]
+    fn bip84_account_indexes_roundtrip_and_match_published_and_core_vectors() {
+        let first = restore_mnemonic(VECTOR_MNEMONIC, "").unwrap();
+        let second = first.account_at(1).unwrap();
+        assert_eq!(first.account().account_index(), Some(0));
+        assert_eq!(second.account().account_index(), Some(1));
+        assert_eq!(
+            second.account().derivation_path(),
+            &[
+                84 | HARDENED,
+                harbor_net::COIN_TYPE | HARDENED,
+                1 | HARDENED
+            ]
+        );
+        assert_ne!(first.address(0, 0).unwrap(), second.address(0, 0).unwrap());
+
+        let public = Account::from_account_xpub(&second.account_xpub()).unwrap();
+        assert_eq!(public.derivation_path(), second.account().derivation_path());
+        assert_eq!(public.address(0, 0).unwrap(), second.address(0, 0).unwrap());
+        let descriptors = second.descriptors().unwrap();
+        assert_eq!(
+            Account::from_descriptor(&descriptors.0)
+                .unwrap()
+                .account_index(),
+            Some(1)
+        );
+        assert_eq!(
+            Account::from_descriptor(&descriptors.1)
+                .unwrap()
+                .account_index(),
+            Some(1)
+        );
+
+        assert!(first.account_at(HARDENED).is_err());
+        assert!(first.account_at(u32::MAX).is_err());
+
+        use k256::ecdsa::signature::hazmat::PrehashVerifier;
+        let digest = [0x42; 32];
+        let signature = second.sign_digest(0, 0, digest).unwrap();
+        let verifying_key = k256::ecdsa::VerifyingKey::from_sec1_bytes(
+            &second.account().derive_public_key(0, 0).unwrap(),
+        )
+        .unwrap();
+        let signature = k256::ecdsa::Signature::from_slice(&signature).unwrap();
+        verifying_key.verify_prehash(&digest, &signature).unwrap();
+
+        // The published BIP84 account-0 address is checked against the standard vector at
+        // https://bips.dev/84/. Account 1
+        // was independently derived with Bitcoin Core 32.1 `getdescriptorinfo`/`deriveaddresses`
+        // from the same BIP39 root using m/84'/0'/1'/0/0.
+        #[cfg(feature = "mainnet")]
+        {
+            assert_eq!(
+                first.address(0, 0).unwrap(),
+                "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+            );
+            assert_eq!(
+                second.address(0, 0).unwrap(),
+                "bc1qku0qh0mc00y8tk0n65x2tqw4trlspak0fnjmfz"
+            );
+        }
+    }
+
+    #[test]
+    fn bip84_account_import_rejects_wrong_network_and_origin_path() {
+        let wallet = restore_mnemonic(VECTOR_MNEMONIC, "")
+            .unwrap()
+            .account_at(1)
+            .unwrap();
+        let mut payload = base58check_decode(&wallet.account_xpub()).unwrap();
+        let other_version = if harbor_net::MAINNET {
+            0x0435_87cf_u32
+        } else {
+            0x0488_b21e_u32
+        };
+        payload[..4].copy_from_slice(&other_version.to_be_bytes());
+        let wrong_network = base58check_encode(&payload);
+        assert!(Account::from_account_xpub(&wrong_network).is_err());
+
+        let descriptor = wallet.account().descriptor(0).unwrap();
+        let body = check_descriptor_checksum(&descriptor).unwrap();
+        let wrong_path = body.replace("/1h]", "/2h]");
+        let wrong_path = format!("{wrong_path}#{}", descriptor_checksum(&wrong_path).unwrap());
+        assert!(Account::from_descriptor(&wrong_path).is_err());
     }
 
     #[test]
@@ -1384,6 +1658,7 @@ mod tests {
             &base58check_decode(&wallet.account().to_vpub().unwrap()).unwrap()[..4],
             &ACTIVE_VPUB.to_be_bytes()
         );
+        assert!(wallet.account_at(1).is_err());
 
         let descriptor = wallet.account().descriptor(0).unwrap();
         assert!(descriptor.contains("/0h]"));

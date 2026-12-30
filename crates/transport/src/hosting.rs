@@ -108,11 +108,19 @@ impl Service {
     }
     pub(crate) fn check_reply(self, body: &[u8]) -> io::Result<()> {
         let status: serde_json::Value = serde_json::from_slice(body).map_err(config_error)?;
+        let safe_broadcast_contract = match self {
+            Service::Recovery | Service::Clawback => {
+                status["ordinary_transaction_broadcast"] == false
+                    && status["pinned_cancel_to_cold_relay_configured"].is_boolean()
+            }
+            Service::Pin => true,
+            Service::Proofs => status["broadcast"].is_boolean(),
+        };
         if status["ok"] != true
             || status["network"] != harbor_net::NAME
             || (self == Self::Pin && status["service"] != "pin")
             || (self == Self::Proofs && status["service"] != "proofs")
-            || (self != Self::Pin && !status["broadcast"].is_boolean())
+            || !safe_broadcast_contract
             || (matches!(self, Self::Recovery | Self::Clawback) && status.get("service").is_some())
         {
             return Err(io::Error::other(
@@ -290,6 +298,40 @@ pub(crate) fn isolated_storage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tower_health_accepts_companion_non_broadcast_contract() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "ok": true,
+            "network": harbor_net::NAME,
+            "ordinary_transaction_broadcast": false,
+            "pinned_cancel_to_cold_relay_configured": false,
+        }))
+        .unwrap();
+        assert!(Service::Recovery.check_reply(&body).is_ok());
+        assert!(Service::Clawback.check_reply(&body).is_ok());
+    }
+
+    #[test]
+    fn tower_health_rejects_ordinary_broadcast_or_missing_policy_status() {
+        let broadcasting = serde_json::to_vec(&serde_json::json!({
+            "ok": true,
+            "network": harbor_net::NAME,
+            "ordinary_transaction_broadcast": true,
+            "pinned_cancel_to_cold_relay_configured": false,
+        }))
+        .unwrap();
+        assert!(Service::Recovery.check_reply(&broadcasting).is_err());
+
+        let missing_policy = serde_json::to_vec(&serde_json::json!({
+            "ok": true,
+            "network": harbor_net::NAME,
+            "ordinary_transaction_broadcast": false,
+        }))
+        .unwrap();
+        assert!(Service::Clawback.check_reply(&missing_policy).is_err());
+    }
+
     #[test]
     fn onboarding_cannot_expose_local_admin() {
         let mut labels = std::collections::BTreeSet::new();

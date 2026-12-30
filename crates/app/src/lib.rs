@@ -23,3 +23,5 @@ pub use model::{Controller, Effect};
 
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod message_flow_tests;

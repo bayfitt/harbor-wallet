@@ -45,11 +45,11 @@ fn breakdown(p: &mut Page, name: &str, t: &Split) {
 fn text(endpoint: &Option<String>) -> &str {
     endpoint.as_deref().unwrap_or("Not configured")
 }
-fn account_derivation_path(electrum_seed: bool) -> String {
+fn account_derivation_path(electrum_seed: bool, account_index: u32) -> String {
     if electrum_seed {
         "m/0'".to_owned()
     } else {
-        format!("m/84'/{}'/0'", harbor_net::COIN_TYPE)
+        format!("m/84'/{}'/{account_index}'", harbor_net::COIN_TYPE)
     }
 }
 fn tradeoff(source: Source) -> &'static str {
@@ -243,7 +243,10 @@ impl Controller {
                 p.value = format!(
                     "Account {}\n{}",
                     s.account_id(),
-                    account_derivation_path(s.electrum_seed())
+                    account_derivation_path(
+                        s.electrum_seed(),
+                        s.account().account_index().unwrap_or_default(),
+                    )
                 );
                 p.row(
                     64,
@@ -975,9 +978,13 @@ mod derivation_path_tests {
     #[test]
     fn bip84_account_display_uses_the_active_network_coin_type() {
         assert_eq!(
-            account_derivation_path(false),
+            account_derivation_path(false, 0),
             format!("m/84'/{}'/0'", harbor_net::COIN_TYPE)
         );
-        assert_eq!(account_derivation_path(true), "m/0'");
+        assert_eq!(
+            account_derivation_path(false, 1),
+            format!("m/84'/{}'/1'", harbor_net::COIN_TYPE)
+        );
+        assert_eq!(account_derivation_path(true, 1), "m/0'");
     }
 }

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Harbor Third-Party Licenses</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.55 system-ui, sans-serif; }
+    body { max-width: 72rem; margin: 0 auto; padding: 1.5rem; }
+    a { color: #79b8ff; }
+    pre { max-height: 24rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+    section, article { border-top: 1px solid #7778; margin-top: 1.5rem; padding-top: 1rem; }
+    ul { padding-left: 1.5rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Harbor Third-Party Licenses</h1>
+    <p>This is a workspace-wide inventory across the Android and Companion targets, including additional optional and test dependencies. Each artifact contains a subset.</p>
+
+    <h2>License overview</h2>
+    <ul>
+      {{#each overview}}
+      <li><a href="#{{id}}">{{name}}</a> ({{count}} packages)</li>
+      {{/each}}
+    </ul>
+
+    <section>
+      <h2>Project-specific license terms</h2>
+      <p>
+        Slint package metadata offers GPL-3.0-only, its royalty-free license,
+        or its software license. Harbor selects Slint's royalty-free license
+        for the packages listed below. The full project-specific text is
+        distributed beside this report.
+      </p>
+      <ul>
+        <li>i-slint-backend-selector 1.19.1</li>
+        <li>i-slint-common 1.19.1</li>
+        <li>i-slint-compiler 1.19.1</li>
+        <li>i-slint-core 1.19.1</li>
+        <li>i-slint-core-macros 1.19.1</li>
+        <li>i-slint-renderer-software 1.19.1</li>
+        <li>slint 1.19.1</li>
+        <li>slint-macros 1.19.1</li>
+      </ul>
+      <p><a href="LicenseRef-Slint-Royalty-free-2.0.md">Read the Slint royalty-free license text</a></p>
+    </section>
+
+    <h2>License text</h2>
+    {{#each licenses}}
+    <article>
+      <h3 id="{{id}}">{{name}}</h3>
+      <h4>Used by</h4>
+      <ul>
+        {{#each used_by}}
+        <li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>
+        {{/each}}
+      </ul>
+      <pre>{{text}}</pre>
+    </article>
+    {{/each}}
+  </main>
+</body>
+</html>

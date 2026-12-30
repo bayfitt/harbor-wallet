@@ -40,9 +40,20 @@ if [[ "${ALLOW_DIFFERENT_TOOLCHAIN:-0}" != 1 ]]; then
     grep -Eq '^Pkg.Revision[[:space:]]*=[[:space:]]*27\.1\.12297006$' "$ANDROID_NDK_HOME/source.properties"
 fi
 source_tree_sha256_before=""
+source_git_head_before=""
+source_tree_dirty_before=""
 if [[ "$NETWORK" == unified || "$NETWORK" == mainnet ]]; then
     source_tree_json=$(python3 scripts/source-tree-digest.py "$PWD")
     source_tree_sha256_before=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])' <<<"$source_tree_json")
+    source_git_head_before=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["git_commit"] or "")' <<<"$source_tree_json")
+    [[ "$source_git_head_before" =~ ^[0-9a-f]{40,64}$ ]] || {
+        echo "Could not identify the source Git commit for Android provenance" >&2
+        exit 2
+    }
+    source_tree_dirty_before=0
+    if [[ -n "$(git status --porcelain --untracked-files=all)" ]]; then
+        source_tree_dirty_before=1
+    fi
 fi
 build_abi() {
     local target="$1"
@@ -112,11 +123,20 @@ if [[ "$NETWORK" == unified || "$NETWORK" == mainnet ]]; then
 
     source_tree_json=$(python3 scripts/source-tree-digest.py "$PWD")
     source_tree_sha256_after=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])' <<<"$source_tree_json")
-    if [[ "$source_tree_sha256_after" != "$source_tree_sha256_before" ]]; then
+    source_git_head_after=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["git_commit"] or "")' <<<"$source_tree_json")
+    source_tree_dirty_after=0
+    if [[ -n "$(git status --porcelain --untracked-files=all)" ]]; then
+        source_tree_dirty_after=1
+    fi
+    if [[ "$source_tree_sha256_after" != "$source_tree_sha256_before" || \
+          "$source_git_head_after" != "$source_git_head_before" || \
+          "$source_tree_dirty_after" != "$source_tree_dirty_before" ]]; then
         echo "Source tree changed during the Android release build; refusing to attest the APK" >&2
         exit 2
     fi
     source_tree_sha256="$source_tree_sha256_before"
+    source_git_head="$source_git_head_before"
+    source_tree_dirty="$source_tree_dirty_before"
     apk_sha256=$(sha256sum "$OUT_DIR/harbor-unsigned.apk" | cut -d' ' -f1)
     ndk_revision=$(sed -n 's/^Pkg.Revision[[:space:]]*=[[:space:]]*//p' "$ANDROID_NDK_HOME/source.properties" | head -n 1)
     # JAVA_TOOL_OPTIONS causes the JVM to print an informational line before
@@ -131,7 +151,7 @@ if [[ "$NETWORK" == unified || "$NETWORK" == mainnet ]]; then
     fi
     attestation="$OUT_DIR/android-mainnet-signing-attestation.txt"
     {
-        printf 'format=harbor-android-mainnet-signing-v2\n'
+        printf 'format=harbor-android-mainnet-signing-v3\n'
         printf 'profile=%s\n' "$NETWORK"
         printf 'mainnet_policy=%s\n' "$mainnet_policy"
         printf 'mainnet_features=%s\n' "$mainnet_features"
@@ -139,6 +159,8 @@ if [[ "$NETWORK" == unified || "$NETWORK" == mainnet ]]; then
         printf 'mainnet_marker=%s\n' "$mainnet_marker"
         printf 'apk_sha256=%s\n' "$apk_sha256"
         printf 'source_tree_sha256=%s\n' "$source_tree_sha256"
+        printf 'source_git_head=%s\n' "$source_git_head"
+        printf 'source_tree_dirty=%s\n' "$source_tree_dirty"
         printf 'rustc=%s\n' "$(rustc --version)"
         printf 'ndk_revision=%s\n' "$ndk_revision"
         printf 'javac=%s\n' "$javac_version"

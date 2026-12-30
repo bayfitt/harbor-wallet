@@ -28,6 +28,26 @@ def source_digest(path: Path) -> dict[str, object]:
 
 
 class SourceSnapshotTests(unittest.TestCase):
+    def test_digest_omits_local_build_outputs_private_candidates_and_nested_arti_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "source"
+            source.mkdir()
+            (source / "Cargo.lock").write_text("parent lock is a build input\n")
+            (source / "src.rs").write_text("pub fn value() -> u8 { 7 }\n")
+            original = source_digest(source)["sha256"]
+
+            (source / ".tmp" / "cargo").mkdir(parents=True)
+            (source / ".tmp" / "cargo" / "tmp.c").write_text("generated compiler input\n")
+            (source / "ports" / "arti").mkdir(parents=True)
+            (source / "ports" / "arti" / "Cargo.lock").write_text("nested lock omitted\n")
+            (source / "private.pem").write_text("local key candidate\n")
+            (source / "identity.private.new").write_text("staged key candidate\n")
+            (source / "app-routes.json").write_text('{"private_peer":"local-only"}\n')
+            (source / ".result-cache").write_text("local result\n")
+            (source / "result").write_text("local result link\n")
+
+            self.assertEqual(source_digest(source)["sha256"], original)
+
     def test_digest_normalizes_write_bits_but_binds_executable_bits(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "source"
@@ -54,6 +74,7 @@ class SourceSnapshotTests(unittest.TestCase):
             executable.chmod(0o775)
             (source / ".local").mkdir()
             (source / ".local" / "private.key").write_text("not an input\n")
+            (source / "app-routes.json").write_text('{"private_peer":"local-only"}\n')
             first = base / "first.tar.gz"
             second = base / "second.tar.gz"
 
@@ -74,6 +95,7 @@ class SourceSnapshotTests(unittest.TestCase):
                 archive.extractall(extracted, filter="data")
             self.assertEqual(source_digest(source)["sha256"], source_digest(extracted)["sha256"])
             self.assertFalse((extracted / ".local").exists())
+            self.assertFalse((extracted / "app-routes.json").exists())
             self.assertTrue(os.access(extracted / "scripts" / "run.sh", os.X_OK))
 
     def test_snapshot_matches_checkout_excludes_local_outputs_and_is_immutable(self) -> None:

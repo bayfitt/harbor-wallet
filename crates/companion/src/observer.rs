@@ -32,7 +32,9 @@ use crate::{
 pub const MAX_WATCHED_OUTPOINTS_PER_POLL: usize = 256;
 pub const MAX_HISTORY_TRANSACTIONS_PER_POLL: usize = 20_000;
 pub const TESTNET_CANCEL_BROADCAST_ACK: &str = "BROADCAST PRE-SIGNED CANCELLATIONS ON TESTNET4";
-pub const MAINNET_CANCEL_BROADCAST_ACK: &str = "BROADCAST PRE-SIGNED CANCELLATIONS ON MAINNET";
+/// Legacy CLI status text only; Mainnet authorization is always rejected.
+pub const MAINNET_CANCEL_BROADCAST_ACK: &str =
+    "MAINNET AUTO-CANCEL DISABLED UNTIL VALIDATING NODE MEMPOOL CHECK";
 
 /// Caller-owned explicit opt-in. The daemon never constructs this permit or
 /// enables relaying as part of `serve`.
@@ -48,6 +50,11 @@ pub type TestnetCancelBroadcastPermit = CancelBroadcastPermit;
 /// Validates the exact acknowledgement for the active profile and binds the
 /// resulting permit to that profile.
 pub fn authorize_cancel_broadcast(acknowledgement: &str) -> Result<CancelBroadcastPermit> {
+    if Network::active() == Network::Mainnet {
+        return Err(CompanionError::Policy(
+            "Mainnet auto-cancel is disabled until a consensus-validating node confirms the conflict in its mempool".into(),
+        ));
+    }
     if acknowledgement != Network::active().relay_acknowledgement() {
         return Err(CompanionError::Invalid(format!(
             "exact {} broadcast acknowledgement is required",
@@ -1761,15 +1768,16 @@ mod tests {
     #[test]
     fn cancellation_relay_requires_an_exact_active_profile_acknowledgement() {
         let expected = Network::active().relay_acknowledgement();
-        let permit = authorize_cancel_broadcast(&expected).unwrap();
-        assert_eq!(permit.network, Network::active());
         assert!(authorize_cancel_broadcast("BROADCAST PRE-SIGNED CANCELLATIONS").is_err());
 
         if Network::active() == Network::Mainnet {
             assert_eq!(expected, MAINNET_CANCEL_BROADCAST_ACK);
-            assert!(authorize_mainnet_cancel_broadcast(&expected).is_ok());
+            assert!(authorize_cancel_broadcast(&expected).is_err());
+            assert!(authorize_mainnet_cancel_broadcast(&expected).is_err());
             assert!(authorize_testnet_cancel_broadcast(TESTNET_CANCEL_BROADCAST_ACK).is_err());
         } else {
+            let permit = authorize_cancel_broadcast(&expected).unwrap();
+            assert_eq!(permit.network, Network::active());
             assert!(authorize_mainnet_cancel_broadcast(MAINNET_CANCEL_BROADCAST_ACK).is_err());
             if Network::active() == Network::Testnet4 {
                 assert!(authorize_testnet_cancel_broadcast(TESTNET_CANCEL_BROADCAST_ACK).is_ok());
@@ -2147,6 +2155,11 @@ mod tests {
 
     #[test]
     fn opt_in_cancel_rechecks_real_mempool_tx_and_broadcasts_only_pinned_cancel() {
+        let Ok(permit) = authorize_cancel_broadcast(&Network::active().relay_acknowledgement())
+        else {
+            assert_eq!(Network::active(), Network::Mainnet);
+            return;
+        };
         let (vault, event, observed, parent_raw, conflict_raw, cancel_raw) =
             auto_cancel_fixture(true);
         let conflict_tx = Transaction::parse(&conflict_raw).unwrap();
@@ -2162,8 +2175,6 @@ mod tests {
             genesis,
             Value::String(cancel_tx.txid.to_display_hex()),
         ]);
-        let acknowledgement = Network::active().relay_acknowledgement();
-        let permit = authorize_cancel_broadcast(&acknowledgement).unwrap();
         let event_key = public_key_hex(4);
         let claimed_action_id = std::cell::RefCell::new(None);
         let accepted_action_id = std::cell::RefCell::new(None);
@@ -2207,6 +2218,11 @@ mod tests {
 
     #[test]
     fn opt_in_cancel_reacts_to_a_confirmed_block_spend() {
+        let Ok(permit) = authorize_cancel_broadcast(&Network::active().relay_acknowledgement())
+        else {
+            assert_eq!(Network::active(), Network::Mainnet);
+            return;
+        };
         let (vault, _, observed, parent_raw, conflict_raw, cancel_raw) = auto_cancel_fixture(true);
         let conflict_tx = Transaction::parse(&conflict_raw).unwrap();
         let cancel_tx = Transaction::parse(&cancel_raw).unwrap();
@@ -2237,9 +2253,6 @@ mod tests {
             genesis,
             Value::String(cancel_tx.txid.to_display_hex()),
         ]);
-        let permit =
-            authorize_cancel_broadcast(&Network::active().relay_acknowledgement()).unwrap();
-
         let receipt = auto_cancel_if_conflict(
             &mut cancellation,
             &mut broadcaster,
@@ -2268,6 +2281,11 @@ mod tests {
 
     #[test]
     fn accepted_cancel_with_store_failure_is_not_reported_as_unrelayed() {
+        let Ok(permit) = authorize_cancel_broadcast(&Network::active().relay_acknowledgement())
+        else {
+            assert_eq!(Network::active(), Network::Mainnet);
+            return;
+        };
         let (vault, event, observed, parent_raw, conflict_raw, cancel_raw) =
             auto_cancel_fixture(true);
         let conflict_tx = Transaction::parse(&conflict_raw).unwrap();
@@ -2283,8 +2301,6 @@ mod tests {
             genesis,
             Value::String(cancel_tx.txid.to_display_hex()),
         ]);
-        let permit =
-            authorize_cancel_broadcast(&Network::active().relay_acknowledgement()).unwrap();
         let error = auto_cancel_if_conflict_with_state(
             &mut cancellation,
             &mut broadcaster,
@@ -2312,6 +2328,11 @@ mod tests {
 
     #[test]
     fn opt_in_cancel_does_not_broadcast_when_mempool_tx_does_not_spend_watched_utxo() {
+        let Ok(permit) = authorize_cancel_broadcast(&Network::active().relay_acknowledgement())
+        else {
+            assert_eq!(Network::active(), Network::Mainnet);
+            return;
+        };
         let (vault, event, observed, parent_raw, conflict_raw, cancel_raw) =
             auto_cancel_fixture(false);
         let conflict_tx = Transaction::parse(&conflict_raw).unwrap();
@@ -2323,8 +2344,6 @@ mod tests {
             Value::String(hex::encode(conflict_raw)),
         ]);
         let mut broadcaster = electrum_with_replies(vec![genesis]);
-        let acknowledgement = Network::active().relay_acknowledgement();
-        let permit = authorize_cancel_broadcast(&acknowledgement).unwrap();
         let event_key = public_key_hex(4);
 
         let result = auto_cancel_if_conflict(
@@ -2348,6 +2367,11 @@ mod tests {
 
     #[test]
     fn persisted_action_claim_blocks_a_second_broadcast_attempt() {
+        let Ok(permit) = authorize_cancel_broadcast(&Network::active().relay_acknowledgement())
+        else {
+            assert_eq!(Network::active(), Network::Mainnet);
+            return;
+        };
         let (vault, event, observed, parent_raw, conflict_raw, cancel_raw) =
             auto_cancel_fixture(true);
         let conflict_tx = Transaction::parse(&conflict_raw).unwrap();
@@ -2360,8 +2384,6 @@ mod tests {
             Value::String(hex::encode(conflict_raw)),
         ]);
         let mut broadcaster = electrum_with_replies(vec![genesis]);
-        let acknowledgement = Network::active().relay_acknowledgement();
-        let permit = authorize_cancel_broadcast(&acknowledgement).unwrap();
         let event_key = public_key_hex(4);
 
         let result = auto_cancel_if_conflict_with_claim(

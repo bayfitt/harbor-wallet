@@ -10,14 +10,37 @@ from contextlib import ExitStack
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.parse import parse_qs, urlsplit
 
 
+COMMAND_TIMEOUT_SECONDS = 15
+
+
+def seconds_between(minimum, maximum):
+    def parse_seconds(value):
+        try:
+            seconds = int(value, 10)
+        except ValueError as error:
+            raise argparse.ArgumentTypeError("must be an integer number of seconds") from error
+        if not minimum <= seconds <= maximum:
+            raise argparse.ArgumentTypeError(
+                f"must be between {minimum} and {maximum} seconds"
+            )
+        return seconds
+
+    return parse_seconds
+
+
 def run(command, *args):
     result = subprocess.run(
-        [*command, *args], check=True, capture_output=True, text=True, timeout=15
+        [*command, *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=COMMAND_TIMEOUT_SECONDS,
     )
     return result.stdout.strip()
 
@@ -71,7 +94,7 @@ def request(path, method="GET"):
         connection.close()
 
 
-def wait_status(invoice, status, seen, confirmed):
+def wait_status(invoice, status, seen, confirmed, timeout=20):
     def read():
         code, _, data = request(invoice["status_path"])
         if code != 200:
@@ -84,14 +107,37 @@ def wait_status(invoice, status, seen, confirmed):
         and (view["status"], view["observed_sats"], view["confirmed_sats"])
         == (status, seen, confirmed),
         f"checkout reaches {status}",
+        timeout=timeout,
     )
     print(f"{status}: observed={seen} confirmed={confirmed}", flush=True)
     return result
 
 
+def stale_index_cli(root, executable):
+    """Wrap rbitcoin-cli so readiness fails closed while other RPCs still work."""
+    marker = root / "stale-index-query-seen"
+    wrapper = root / "rbitcoin-cli-stale-index"
+    real_cli = os.path.abspath(executable)
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"real_cli = {real_cli!r}\n"
+        f"marker = {os.fspath(marker)!r}\n"
+        "args = sys.argv[1:]\n"
+        'if args[-2:] == ["getindexinfo", "scripthashindex"]:\n'
+        '    open(marker, "w", encoding="ascii").close()\n'
+        '    print(\'{"scripthashindex":{"synced":false,"best_block_height":0}}\')\n'
+        "    raise SystemExit(0)\n"
+        "os.execv(real_cli, [real_cli, *args])\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+    return os.fspath(wrapper), marker
+
+
 def test_checkout(args, root, stack):
     core_version = r"(?<![0-9.])32\.1(?:\.0)?(?![0-9.])"
-    rbitcoin_version = r"(?<![0-9.])0\.10\.3(?![0-9.])"
+    rbitcoin_version = rf"(?<![0-9.]){re.escape(args.rbitcoin_version)}(?![0-9.])"
     require_version(args.bitcoind, "Bitcoin Core node", core_version)
     require_version(args.bitcoin_cli, "Bitcoin Core CLI", core_version)
     require_version(args.rbitcoin_node, "rbitcoin node", rbitcoin_version)
@@ -154,21 +200,40 @@ def test_checkout(args, root, stack):
     assert invoice["display_fiat"] == "USD 10.00"
     assert invoice["payment_uri"] == f"bitcoin:{expected[0]}?amount=0.0001"
 
-    def serve():
+    def serve(rbitcoin_cli=None, log_name="checkout.log"):
+        command = [
+            *companion, "serve", "--listen", "127.0.0.1:18789",
+            "--electrum", "tcp://127.0.0.1:15001", "--poll-seconds", "1",
+        ]
+        if args.rbitcoin_index_readiness:
+            command.extend([
+                "--rbitcoin-cli", rbitcoin_cli or args.rbitcoin_cli,
+                "--rbitcoin-data-dir", str(rbitcoin_dir),
+            ])
+        else:
+            command.append("--trust-electrum-history-completeness")
         return start(
             stack,
-            [
-                *companion, "serve", "--listen", "127.0.0.1:18789",
-                "--electrum", "tcp://127.0.0.1:15001", "--poll-seconds", "1",
-            ],
-            root / "checkout.log",
+            command,
+            root / log_name,
         )
+
+    path = invoice["invoice_path"]
+    if args.rbitcoin_index_readiness:
+        stale_cli, marker = stale_index_cli(root, args.rbitcoin_cli)
+        stale_checkout = serve(stale_cli, "checkout-stale-index.log")
+        eventually(marker.exists, lambda seen: seen, "stale-index RPC interception")
+        checking = wait_status(invoice, "checking", None, None)
+        assert checking["payment_uri"] is None
+        assert request(f"{path}/qr.svg")[0] == 404
+        assert b'"payment_source_ready":false' in request("/healthz")[2]
+        stop(stale_checkout)
+        print("stale local index stayed checking with payment QR hidden", flush=True)
 
     checkout = serve()
     awaiting = wait_status(invoice, "awaiting", 0, 0)
     assert awaiting["address"] == expected[0]
     assert awaiting["display_fiat"] == "USD 10.00"
-    path = invoice["invoice_path"]
     code, headers, page = request(path)
     assert code == 200 and headers["Content-Type"].startswith("text/html")
     assert headers["Cache-Control"] == "no-store"
@@ -246,16 +311,51 @@ def test_checkout(args, root, stack):
     assert stale["payment_uri"] is None
     assert b'"payment_source_ready":false' in request("/healthz")[2]
     start(stack, backend_command, root / "rbitcoin.log")
-    wait_status(invoice, "settled", 10_000, 10_000)
+    wait_status(invoice, "settled", 10_000, 10_000, timeout=args.reconnect_timeout_seconds)
     print("restart, index persistence, expiry and backend reconnection passed", flush=True)
 
 
 def main():
+    global COMMAND_TIMEOUT_SECONDS
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("companion", "bitcoind", "bitcoin-cli", "rbitcoin-node", "rbitcoin-cli", "descriptor"):
         parser.add_argument(f"--{option}", required=True)
     parser.add_argument("--sample-directory", help="Save the synthetic payer page and images")
+    parser.add_argument(
+        "--command-timeout-seconds",
+        type=seconds_between(1, 600),
+        default=COMMAND_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help="Bound each RPC/CLI subprocess (default: 15, maximum: 600)",
+    )
+    parser.add_argument(
+        "--reconnect-timeout-seconds",
+        type=seconds_between(1, 3600),
+        default=20,
+        metavar="SECONDS",
+        help="Wait for settlement after restarting the history backend (default: 20)",
+    )
+    parser.add_argument(
+        "--rbitcoin-version",
+        default="0.10.99",
+        help=(
+            "Exact rbitcoin node and CLI version to require "
+            "(default: 0.10.99, the tested scripthash-readiness API build)"
+        ),
+    )
+    readiness = parser.add_mutually_exclusive_group(required=True)
+    readiness.add_argument(
+        "--rbitcoin-index-readiness",
+        action="store_true",
+        help="Require rbitcoin getindexinfo scripthashindex to be synced through the tip",
+    )
+    readiness.add_argument(
+        "--trust-electrum-history-completeness",
+        action="store_true",
+        help="Run against an Electrum backend without a local index completeness proof",
+    )
     args = parser.parse_args()
+    COMMAND_TIMEOUT_SECONDS = args.command_timeout_seconds
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="harbor-checkout-") as directory:
         root = Path(directory)
@@ -265,7 +365,12 @@ def main():
         except Exception as error:
             if isinstance(error, subprocess.CalledProcessError) and error.stderr:
                 print(error.stderr[-1500:])
-            for log in (root / "core.log", root / "rbitcoin.log", root / "checkout.log"):
+            for log in (
+                root / "core.log",
+                root / "rbitcoin.log",
+                root / "checkout-stale-index.log",
+                root / "checkout.log",
+            ):
                 if log.exists():
                     print(f"== {log.name} ==\n{log.read_text(errors='replace')[-2500:]}")
             raise

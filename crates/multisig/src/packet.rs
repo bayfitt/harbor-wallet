@@ -8,7 +8,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use wallet_policy::MAX_MONEY;
 
+// Parser and serialized PSBT frame resource cap. This is independent of the
+// consensus limit below, which uses BIP141 transaction weight units.
 const MAX_FRAME: usize = 1_048_576;
+const MAX_TRANSACTION_WEIGHT: usize = 4_000_000;
+// Wallet packet resource limits, independent of Bitcoin consensus limits.
 const MAX_INS: usize = 64;
 const MAX_OUTS: usize = 32;
 type Map = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -25,18 +29,32 @@ pub struct Input {
 pub struct Output {
     pub address: String,
     pub value: u64,
+    /// Exact scriptPubKey from the unsigned transaction. OP_RETURN outputs have no address.
+    pub script_pubkey: Vec<u8>,
     pub change_index: Option<u32>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Review {
     pub txid: String,
     pub inputs: Vec<Input>,
+    /// Prevout details bound to the same checked input ordering as `inputs`.
+    pub input_details: Vec<ReviewedInput>,
     pub outputs: Vec<Output>,
     pub fee: u64,
     pub signatures: usize,
     pub required: usize,
     pub id: [u8; 32],
     pub size_bound: usize,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewedInput {
+    pub txid: String,
+    pub vout: u32,
+    pub value: u64,
+    pub branch: u32,
+    pub index: u32,
+    pub script_pubkey: Vec<u8>,
+    pub sequence: u32,
 }
 #[derive(Clone)]
 pub struct Packet {
@@ -65,6 +83,13 @@ fn put_len(out: &mut Vec<u8>, n: usize) {
     } else {
         out.push(254);
         out.extend((n as u32).to_le_bytes())
+    }
+}
+fn compact_size_len(n: usize) -> usize {
+    match n {
+        0..=252 => 1,
+        253..=65535 => 3,
+        _ => 5,
     }
 }
 fn field(out: &mut Vec<u8>, data: &[u8]) {
@@ -167,14 +192,38 @@ impl Packet {
         fee: u64,
         change_index: u32,
     ) -> Result<Self> {
+        Self::payment_with_data(policy, inputs, recipient, amount, fee, change_index, &[])
+    }
+
+    /// Build a payment with zero-value OP_RETURN outputs. Their scripts are preserved verbatim
+    /// and become public if mined.
+    pub fn payment_with_data(
+        policy: &Policy,
+        inputs: &[Input],
+        recipient: &str,
+        amount: u64,
+        fee: u64,
+        change_index: u32,
+        data_scripts: &[&[u8]],
+    ) -> Result<Self> {
         if inputs.is_empty() || inputs.len() > MAX_INS || amount < 330 || fee == 0 {
             return Err(Error::Amount);
+        }
+        if data_scripts.len() + 1 > MAX_OUTS
+            || data_scripts
+                .iter()
+                .any(|script| script.first() != Some(&0x6a) || script.len() > MAX_FRAME)
+        {
+            return Err(Error::Packet);
         }
         let funds = sum(inputs.iter().map(|i| i.value))?;
         let rest =
             wallet_policy::available_change(funds, amount, fee, MAX_MONEY).ok_or(Error::Amount)?;
         if (1..330).contains(&rest) {
             return Err(Error::Amount);
+        }
+        if data_scripts.len() + 1 + usize::from(rest > 0) > MAX_OUTS {
+            return Err(Error::Packet);
         }
         let mut raw = 2i32.to_le_bytes().to_vec();
         put_len(&mut raw, inputs.len());
@@ -187,13 +236,16 @@ impl Packet {
             raw.push(0);
             raw.extend(0xfffffffdu32.to_le_bytes());
         }
-        let mut changes = vec![None];
-        put_len(&mut raw, if rest > 0 { 2 } else { 1 });
+        let mut changes = vec![None; 1 + data_scripts.len()];
+        put_len(&mut raw, changes.len() + usize::from(rest > 0));
         tx_out(
             &mut raw,
             amount,
             &wallet_keys::testnet_address_to_script_pubkey(recipient)?,
         );
+        for script in data_scripts {
+            tx_out(&mut raw, 0, script);
+        }
         if rest > 0 {
             tx_out(
                 &mut raw,
@@ -211,7 +263,7 @@ impl Packet {
         inputs: Vec<Input>,
         changes: Vec<Option<u32>>,
     ) -> Result<Self> {
-        let tx = Transaction::parse(&unsigned).map_err(|_| Error::Packet)?;
+        let tx = Transaction::parse_with_limit(&unsigned, MAX_FRAME).map_err(|_| Error::Packet)?;
         if tx.version != 2
             || tx.lock_time != 0
             || tx.has_witness()
@@ -254,15 +306,31 @@ impl Packet {
             {
                 return Err(Error::Mismatch);
             }
-            let address = wallet_keys::script_pubkey_to_testnet_address(script_pubkey)?;
+            let address = if script_pubkey.first() == Some(&0x6a) {
+                if *value_sats != 0 || change_index.is_some() {
+                    return Err(Error::Packet);
+                }
+                String::new()
+            } else {
+                if *value_sats == 0 {
+                    return Err(Error::Amount);
+                }
+                wallet_keys::script_pubkey_to_testnet_address(script_pubkey)?
+            };
             outputs.push(Output {
                 address,
                 value: *value_sats,
+                script_pubkey: script_pubkey.clone(),
                 change_index,
             });
         }
         let debit = sum(inputs.iter().map(|i| i.value))?;
-        let credit = sum(outputs.iter().map(|i| i.value))?;
+        let credit = outputs.iter().try_fold(0u64, |total, output| {
+            total
+                .checked_add(output.value)
+                .filter(|value| *value <= MAX_MONEY)
+                .ok_or(Error::Amount)
+        })?;
         let fee = debit
             .checked_sub(credit)
             .filter(|f| *f > 0 && *f <= 100_000)
@@ -328,7 +396,7 @@ impl Packet {
         if !global.is_empty() {
             return Err(Error::Packet);
         }
-        let tx = Transaction::parse(&raw).map_err(|_| Error::Packet)?;
+        let tx = Transaction::parse_with_limit(&raw, MAX_FRAME).map_err(|_| Error::Packet)?;
         if tx.inputs.len() > MAX_INS || tx.outputs.len() > MAX_OUTS {
             return Err(Error::Packet);
         }
@@ -459,6 +527,9 @@ impl Packet {
     }
     pub fn review(&self) -> Result<Review> {
         let required = self.policy.threshold() as usize;
+        if self.minimum_final_weight()? > MAX_TRANSACTION_WEIGHT {
+            return Err(Error::Packet);
+        }
         let witness_bytes = 2 + self
             .scripts
             .iter()
@@ -470,6 +541,21 @@ impl Packet {
         Ok(Review {
             txid: self.tx.txid.to_string(),
             inputs: self.inputs.clone(),
+            input_details: self
+                .inputs
+                .iter()
+                .zip(&self.tx.inputs)
+                .zip(&self.scripts)
+                .map(|((input, txin), derived)| ReviewedInput {
+                    txid: input.txid.clone(),
+                    vout: input.vout,
+                    value: input.value,
+                    branch: input.branch,
+                    index: input.index,
+                    script_pubkey: derived.script_pubkey.clone(),
+                    sequence: txin.sequence,
+                })
+                .collect(),
             outputs: self.outputs.clone(),
             fee: self.fee,
             signatures: self
@@ -498,6 +584,12 @@ impl Packet {
             let mut der = sig.normalize_s().to_der().as_bytes().to_vec();
             der.push(1);
             signed.add_signature(n, key, &der)?;
+        }
+        let review = signed.review()?;
+        if review.signatures >= review.required {
+            // The review estimate is exact once every input has its threshold
+            // signatures. Extract also checks the final serialized bytes.
+            signed.extract()?;
         }
         Ok(signed)
     }
@@ -538,10 +630,60 @@ impl Packet {
             field(&mut raw, &self.scripts[n].witness_script);
         }
         raw.extend(&self.unsigned[last..]);
-        let signed = Transaction::parse_with_limit(&raw, 400_000).map_err(|_| Error::Packet)?;
+        let signed = Transaction::parse_with_limit(&raw, MAX_FRAME).map_err(|_| Error::Packet)?;
         if signed.txid != self.tx.txid || !signed.has_witness() {
             return Err(Error::Mismatch);
         }
+        // BIP141 weight = 4 * stripped size + witness serialization delta.
+        // The PSBT/raw frame cap above is a separate resource bound.
+        let weight = self
+            .unsigned
+            .len()
+            .checked_mul(4)
+            .and_then(|base| {
+                raw.len()
+                    .checked_sub(self.unsigned.len())
+                    .and_then(|witness_delta| base.checked_add(witness_delta))
+            })
+            .ok_or(Error::Packet)?;
+        if weight > MAX_TRANSACTION_WEIGHT {
+            return Err(Error::Packet);
+        }
         Ok(raw)
+    }
+
+    /// Lower bound on final BIP141 weight. Existing signatures use their exact
+    /// serialized lengths. Missing signatures contribute only their one-byte
+    /// empty-length prefix, so this can reject impossible transactions early
+    /// without rejecting one whose eventual signatures are short.
+    fn minimum_final_weight(&self) -> Result<usize> {
+        let threshold = self.policy.threshold() as usize;
+        let mut witness_bytes = 2usize; // marker and flag
+        for (partials, derived) in self.partials.iter().zip(&self.scripts) {
+            let mut input_witness = compact_size_len(threshold + 2)
+                .checked_add(1) // empty CHECKMULTISIG dummy
+                .ok_or(Error::Packet)?;
+            let mut present = 0usize;
+            for signature in partials.values().take(threshold) {
+                let item_size = compact_size_len(signature.len())
+                    .checked_add(signature.len())
+                    .ok_or(Error::Packet)?;
+                input_witness = input_witness.checked_add(item_size).ok_or(Error::Packet)?;
+                present += 1;
+            }
+            input_witness = input_witness
+                .checked_add(threshold.saturating_sub(present)) // minimum signature prefixes
+                .and_then(|size| size.checked_add(compact_size_len(derived.witness_script.len())))
+                .and_then(|size| size.checked_add(derived.witness_script.len()))
+                .ok_or(Error::Packet)?;
+            witness_bytes = witness_bytes
+                .checked_add(input_witness)
+                .ok_or(Error::Packet)?;
+        }
+        self.unsigned
+            .len()
+            .checked_mul(4)
+            .and_then(|base| base.checked_add(witness_bytes))
+            .ok_or(Error::Packet)
     }
 }

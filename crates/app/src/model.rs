@@ -2,6 +2,10 @@ use serde::Serialize;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 use sync_engine::{self as engine, Status, time};
 use wallet_keys::{Account, Psbt};
@@ -54,6 +58,11 @@ pub(crate) enum Screen {
     Friends,
     FriendEdit,
     PrivateHome,
+    MessageMenu,
+    MessageAddresses,
+    MessageReview,
+    MessageSigned,
+    MessageVerified,
     VaultReview,
     SharedHome,
     SharedKeys,
@@ -95,6 +104,7 @@ pub(crate) enum Prompt {
     RevealPassword,
     EnrollBiometry,
     Recovery,
+    AccountIndex,
     Passphrase,
     NewPassword,
     RepeatPassword,
@@ -106,6 +116,10 @@ pub(crate) enum Prompt {
     Rate,
     FiatRate(Currency),
     Sign,
+    MessageAddress,
+    MessageText,
+    MessageSignature,
+    MessageSign,
     Txid,
     Peer,
     FilterA,
@@ -148,6 +162,7 @@ pub(crate) enum Prompt {
     VaultRegister,
     ShareKey,
     ShareMember,
+    ShareBsmsToken,
     ShareThreshold,
     ShareDescriptor,
     ShareCompare,
@@ -166,6 +181,7 @@ impl Prompt {
             Unlock
                 | RevealPassword
                 | Sign
+                | MessageSign
                 | TowerJoin
                 | TowerStatus
                 | TowerChallenge
@@ -191,6 +207,72 @@ impl Prompt {
         )
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BiometricPurpose {
+    Unlock,
+    Enroll {
+        screen: Screen,
+    },
+    WalletPassword {
+        prompt: Prompt,
+        prompt_id: i64,
+        screen: Screen,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingBiometric {
+    request_id: i64,
+    purpose: BiometricPurpose,
+}
+
+const BIOMETRIC_REQUEST_HEADER_LEN: usize = std::mem::size_of::<i64>();
+const BIOMETRIC_WALLET_GRANT_HEADER_LEN: usize = 4 + 32 + std::mem::size_of::<u16>();
+pub(crate) const BIOMETRIC_WALLET_GRANT_MIN_LEN: usize =
+    BIOMETRIC_WALLET_GRANT_HEADER_LEN + 12 + 16;
+const BIOMETRIC_WALLET_GRANT_MAX_LEN: usize =
+    BIOMETRIC_WALLET_GRANT_HEADER_LEN + wallet_keys::MAX_WALLET_PASSWORD_BYTES + 12 + 16;
+
+/// Only a strictly newer Rust-issued request may replace an installed
+/// Android callback. Equal IDs belong to the same logical request and must
+/// still be checked with JNI object identity by the Android caller.
+pub(crate) fn biometric_callback_can_replace(current: Option<i64>, candidate: i64) -> bool {
+    candidate > 0
+        && match current {
+            Some(current) => candidate > current,
+            None => true,
+        }
+}
+
+/// A queued Android start may proceed only while its exact controller-issued
+/// reservation is still installed. Cancellation clears the slot; replacement
+/// installs a different ID.
+pub(crate) fn biometric_callback_is_current(current: Option<i64>, candidate: i64) -> bool {
+    candidate > 0 && current == Some(candidate)
+}
+
+/// Prefix an Android Keystore result with the Rust-issued one-shot request id.
+/// The id is not secret; it binds an async callback to the exact controller
+/// request that initiated it.
+pub(crate) fn biometric_response(request_id: i64, payload: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut response = Zeroizing::new(Vec::with_capacity(
+        BIOMETRIC_REQUEST_HEADER_LEN.saturating_add(payload.len()),
+    ));
+    response.extend_from_slice(&request_id.to_le_bytes());
+    response.extend_from_slice(payload);
+    response
+}
+
+pub(crate) fn split_biometric_response(response: &[u8]) -> Option<(i64, &[u8])> {
+    let header: [u8; BIOMETRIC_REQUEST_HEADER_LEN] = response
+        .get(..BIOMETRIC_REQUEST_HEADER_LEN)?
+        .try_into()
+        .ok()?;
+    let request_id = i64::from_le_bytes(header);
+    (request_id > 0).then_some((request_id, &response[BIOMETRIC_REQUEST_HEADER_LEN..]))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Import {
     Invitation,
@@ -217,6 +299,7 @@ pub enum Effect {
         field: String,
         initial: String,
         biometric: bool,
+        biometric_request: Option<i64>,
     },
     Copy {
         value: String,
@@ -250,6 +333,10 @@ pub enum Effect {
     Biometric {
         op: String,
     },
+    BiometricRequest {
+        op: String,
+        request_id: i64,
+    },
 }
 #[derive(Default)]
 pub(crate) struct Setup {
@@ -262,6 +349,7 @@ pub(crate) struct Setup {
     pub extended: bool,
     pub generated: bool,
     pub electrum: bool,
+    pub account_index: u32,
 }
 #[derive(Default)]
 pub(crate) struct Transfer {
@@ -269,6 +357,27 @@ pub(crate) struct Transfer {
     pub amount: u64,
     pub rate: u64,
     pub inputs: BTreeSet<String>,
+    /// Marks the explicit import-and-replace-by-fee flow until review is left
+    /// or the replacement is signed. It is never persisted to the wallet.
+    pub rbf_replacement: bool,
+    /// Exact predecessor PSBT whose input set this replacement must preserve.
+    pub rbf_original: Option<Psbt>,
+    /// CPFP workflow state. The parent and child are public transaction data;
+    /// parent membership in any mempool is never implied by these fields.
+    pub cpfp_mode: bool,
+    pub cpfp_parent: Option<Psbt>,
+    pub cpfp_parent_output_index: Option<usize>,
+    pub cpfp_expected_parent_txid: Option<String>,
+    /// Fresh user confirmation that they checked the parent txid in the
+    /// chosen server. Harbor cannot verify this external status itself.
+    pub cpfp_server_checked: bool,
+    /// Set as soon as a PSBT export is requested. If the user later cancels,
+    /// the persistent reservation remains because the package may have left
+    /// the device.
+    pub cpfp_exported: bool,
+    /// Last accepted fully signed ordinary payment, retained only in memory so
+    /// a user can start CPFP without re-importing the parent PSBT.
+    pub last_signed_psbt: Option<Psbt>,
     /// The draft is funded only by locally matched BIP352 Taproot receipts and
     /// must use the receipt-key signing path after review.
     pub receipt_spend: bool,
@@ -284,6 +393,42 @@ pub(crate) enum DataDraft {
     Payment(Box<Transfer>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MessageMode {
+    Sign,
+    Verify,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MessageOutcome {
+    Valid,
+    Invalid,
+    CannotVerify(String),
+}
+
+#[derive(Default)]
+pub(crate) struct MessageFlow {
+    pub mode: Option<MessageMode>,
+    pub branch: u32,
+    pub index: u32,
+    pub address: String,
+    pub message: Zeroizing<String>,
+    pub signature: String,
+    pub approval: Option<wallet_keys::MessageApproval>,
+    pub outcome: Option<MessageOutcome>,
+}
+
+fn is_message_screen(screen: Screen) -> bool {
+    matches!(
+        screen,
+        Screen::MessageMenu
+            | Screen::MessageAddresses
+            | Screen::MessageReview
+            | Screen::MessageSigned
+            | Screen::MessageVerified
+    )
+}
+
 pub struct Controller {
     pub(crate) risk_acknowledged: bool,
     pub(crate) root: PathBuf,
@@ -297,6 +442,7 @@ pub struct Controller {
     pub(crate) warning: String,
     pub(crate) setup: Setup,
     pub(crate) transfer: Transfer,
+    pub(crate) message_flow: MessageFlow,
     pub(crate) shared: crate::shared::Shared,
     pub(crate) optical: crate::optical::Optical,
     pub(crate) towers: crate::towers::Towers,
@@ -305,6 +451,10 @@ pub struct Controller {
     pub(crate) friends: crate::friends::Friends,
     pub(crate) route_card: Option<transport::mesh::Route>,
     pub(crate) pending: Option<Prompt>,
+    pending_prompt_id: Option<i64>,
+    pending_biometric: Option<PendingBiometric>,
+    biometric_start_token: Arc<AtomicI64>,
+    next_biometric_id: i64,
     pub(crate) importing: Option<Import>,
     pub(crate) outgoing: Zeroizing<Vec<u8>>,
     pub(crate) incoming: Zeroizing<Vec<u8>>,
@@ -356,7 +506,12 @@ impl Controller {
                 rate: 1,
                 ..Default::default()
             },
+            message_flow: MessageFlow::default(),
             pending: None,
+            pending_prompt_id: None,
+            pending_biometric: None,
+            biometric_start_token: Arc::new(AtomicI64::new(0)),
+            next_biometric_id: 0,
             importing: None,
             outgoing: Zeroizing::new(Vec::new()),
             incoming: Zeroizing::new(Vec::new()),
@@ -381,6 +536,95 @@ impl Controller {
         self.wallet
             .as_mut()
             .ok_or(Invalid("Unlock the wallet first."))
+    }
+    fn allocate_biometric_id(&mut self) -> i64 {
+        self.next_biometric_id = self.next_biometric_id.wrapping_add(1).max(1);
+        self.next_biometric_id
+    }
+    fn clear_pending_biometric(&mut self) {
+        self.pending_biometric = None;
+        self.biometric_start_token.store(0, Ordering::Release);
+    }
+    fn request_biometric(&mut self, purpose: BiometricPurpose) -> i64 {
+        let request_id = self.allocate_biometric_id();
+        self.pending_biometric = Some(PendingBiometric {
+            request_id,
+            purpose,
+        });
+        self.biometric_start_token
+            .store(request_id, Ordering::Release);
+        request_id
+    }
+    pub(crate) fn biometric_start_reservation(&self) -> Arc<AtomicI64> {
+        Arc::clone(&self.biometric_start_token)
+    }
+    /// Claim the exact live request once before the Android main handler
+    /// installs its prompt. Invalidation stores zero; replacing a request
+    /// stores its new positive id, so stale queued handlers cannot start it.
+    pub(crate) fn claim_biometric_start(token: &AtomicI64, request_id: i64) -> bool {
+        request_id > 0
+            && token
+                .compare_exchange(request_id, -request_id, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+    /// Validate a JNI callback's start request on the controller thread.
+    /// Wallet-password requests carry the prompt id captured by the button;
+    /// direct unlock/enrollment carry the one-shot id in their Effect.
+    pub(crate) fn begin_biometric(&mut self, op: &str, request: Option<i64>) -> Option<i64> {
+        match op {
+            "disable" => {
+                self.clear_pending_biometric();
+                None
+            }
+            "approve" => {
+                let prompt_id = request?;
+                if self.pending_prompt_id != Some(prompt_id) || !self.bio_full {
+                    return None;
+                }
+                let prompt = self.pending?;
+                if !prompt.uses_wallet_password() {
+                    return None;
+                }
+                let request_id = self.allocate_biometric_id();
+                self.pending_biometric = Some(PendingBiometric {
+                    request_id,
+                    purpose: BiometricPurpose::WalletPassword {
+                        prompt,
+                        prompt_id,
+                        screen: self.screen,
+                    },
+                });
+                self.biometric_start_token
+                    .store(request_id, Ordering::Release);
+                Some(request_id)
+            }
+            "unlock" | "enroll" => {
+                let request_id = request?;
+                let pending = self
+                    .pending_biometric
+                    .filter(|pending| pending.request_id == request_id)?;
+                if op == "unlock" {
+                    if pending.purpose != BiometricPurpose::Unlock {
+                        return None;
+                    }
+                    if self.screen != Screen::Locked || !self.risk_acknowledged || !self.bio {
+                        self.clear_pending_biometric();
+                        return None;
+                    }
+                } else {
+                    let BiometricPurpose::Enroll { screen } = pending.purpose else {
+                        return None;
+                    };
+                    if screen != self.screen || self.root.join("biometric.wallet").is_file() {
+                        self.clear_pending_biometric();
+                        self.outgoing.zeroize();
+                        return None;
+                    }
+                }
+                Some(pending.request_id)
+            }
+            _ => None,
+        }
     }
     pub fn foreground(&mut self) {
         self.status = Status::load(&self.root).unwrap_or_default();
@@ -418,11 +662,14 @@ impl Controller {
         self.route_card = None;
         self.resume_import = None;
         self.pending = None;
+        self.pending_prompt_id = None;
+        self.clear_pending_biometric();
         self.setup = Setup::default();
         self.transfer = Transfer {
             rate: 1,
             ..Default::default()
         };
+        self.message_flow = MessageFlow::default();
         self.focus.zeroize();
         self.txid.zeroize();
         self.incoming.zeroize();
@@ -451,7 +698,16 @@ impl Controller {
         } else {
             None
         };
+        let mut cpfp_transfer = self
+            .transfer
+            .cpfp_mode
+            .then(|| std::mem::take(&mut self.transfer));
         self.lock();
+        if let Some(transfer) = cpfp_transfer.as_mut() {
+            transfer.reviewed = None;
+            transfer.cpfp_server_checked = false;
+            self.transfer = std::mem::take(transfer);
+        }
         self.picker_draft = draft;
         self.personal_route.outer_path = outer_path;
         self.outgoing = export;
@@ -459,10 +715,27 @@ impl Controller {
         self.importing = kind;
     }
     pub fn biometric(&mut self, data: &[u8]) -> Effect {
-        if !self.risk_acknowledged || self.screen != Screen::Locked || !self.bio {
+        let Some((request_id, grant)) = split_biometric_response(data) else {
+            return Effect::None;
+        };
+        let Some(request) = self.pending_biometric else {
+            return Effect::None;
+        };
+        if request.request_id != request_id {
             return Effect::None;
         }
-        let r = match Session::open_grant(&self.root, data) {
+        // A matching callback consumes this request even when its UI context
+        // has changed. Otherwise navigating away and back could revive a
+        // response that was already delivered to a stale screen.
+        self.clear_pending_biometric();
+        if request.purpose != BiometricPurpose::Unlock
+            || !self.risk_acknowledged
+            || self.screen != Screen::Locked
+            || !self.bio
+        {
+            return Effect::None;
+        }
+        let r = match Session::open_grant(&self.root, grant) {
             Ok(wallet) => self.open(wallet),
             Err(_) => Err(Invalid(
                 "Quick unlock unavailable. Use your wallet password.",
@@ -471,16 +744,37 @@ impl Controller {
         self.finish(r)
     }
     pub fn biometric_answer(&mut self, data: &[u8]) -> Effect {
-        let Some(prompt) = self.pending else {
+        let Some((request_id, grant)) = split_biometric_response(data) else {
             return Effect::None;
         };
-        if !prompt.uses_wallet_password() || !self.bio_full {
+        let Some(request) = self.pending_biometric else {
+            return Effect::None;
+        };
+        if request.request_id != request_id {
+            return Effect::None;
+        }
+        self.clear_pending_biometric();
+        let BiometricPurpose::WalletPassword {
+            prompt,
+            prompt_id,
+            screen,
+        } = request.purpose
+        else {
+            return Effect::None;
+        };
+        if self.pending != Some(prompt)
+            || self.pending_prompt_id != Some(prompt_id)
+            || self.screen != screen
+            || !prompt.uses_wallet_password()
+            || !self.bio_full
+        {
             return Effect::None;
         }
         if prompt == Prompt::Unlock && self.wallet.is_none() {
-            return match Session::open_grant(&self.root, data) {
+            return match Session::open_grant(&self.root, grant) {
                 Ok(wallet) => {
                     self.pending = None;
+                    self.pending_prompt_id = None;
                     let result = self.open(wallet);
                     self.finish(result)
                 }
@@ -495,7 +789,7 @@ impl Controller {
         let password = match self
             .wallet
             .as_ref()
-            .and_then(|session| session.password_from_grant(data).ok())
+            .and_then(|session| session.password_from_grant(grant).ok())
         {
             Some(password) => password,
             None => {
@@ -507,7 +801,53 @@ impl Controller {
         };
         self.answer(&password)
     }
-    pub fn biometric_state(&mut self, success: bool) {
+    pub fn biometric_state(&mut self, data: &[u8], success: bool) {
+        let request = if data.is_empty() {
+            None
+        } else {
+            let Some((request_id, payload)) = split_biometric_response(data) else {
+                return;
+            };
+            let Some(request) = self.pending_biometric else {
+                return;
+            };
+            if request.request_id != request_id {
+                return;
+            }
+            self.clear_pending_biometric();
+            Some((request, payload))
+        };
+        if let Some((request, payload)) = request {
+            match (request.purpose, success) {
+                (BiometricPurpose::Enroll { screen }, true) => {
+                    if screen != self.screen
+                        || !(BIOMETRIC_WALLET_GRANT_MIN_LEN..=BIOMETRIC_WALLET_GRANT_MAX_LEN)
+                            .contains(&payload.len())
+                    {
+                        return;
+                    }
+                    if wallet_state::files::atomic(
+                        &self.root.join("biometric.wallet"),
+                        payload,
+                        true,
+                    )
+                    .is_err()
+                    {
+                        self.warning =
+                            "Quick unlock enrollment could not be saved. Password unlock still works."
+                                .into();
+                        self.outgoing.zeroize();
+                        return;
+                    }
+                }
+                (BiometricPurpose::Enroll { screen }, false) if screen != self.screen => return,
+                (_, false) if payload.is_empty() => {}
+                _ => return,
+            }
+        } else if self.pending_biometric.is_some() {
+            // An untagged result is reserved for the synchronous disable path.
+            return;
+        }
         self.bio = self.root.join("biometric.grant").is_file()
             || self.root.join("biometric.wallet").is_file();
         self.bio_full = self.root.join("biometric.wallet").is_file();
@@ -530,7 +870,12 @@ impl Controller {
     pub fn sensitive(&self) -> bool {
         matches!(
             self.screen,
-            Screen::Reveal | Screen::Backup | Screen::Password | Screen::TowerReview
+            Screen::Reveal
+                | Screen::Backup
+                | Screen::Password
+                | Screen::TowerReview
+                | Screen::MessageReview
+                | Screen::MessageSigned
         ) || self.personal_route.pending.is_some()
             || self.private_qr()
     }
@@ -538,6 +883,36 @@ impl Controller {
         self.wallet.is_none() && self.pending.is_none() && self.screen != Screen::Backup
     }
     pub(crate) fn go(&mut self, next: Screen) {
+        let stale_enrollment = next != self.screen
+            && self.pending_biometric.is_some_and(|pending| {
+                matches!(pending.purpose, BiometricPurpose::Enroll { screen } if next != screen)
+            });
+        if stale_enrollment {
+            self.outgoing.zeroize();
+        }
+        if next != self.screen
+            && self
+                .pending_biometric
+                .is_some_and(|pending| match pending.purpose {
+                    BiometricPurpose::Unlock => next != Screen::Locked,
+                    BiometricPurpose::Enroll { screen } => next != screen,
+                    BiometricPurpose::WalletPassword { screen, .. } => next != screen,
+                })
+        {
+            self.clear_pending_biometric();
+        }
+        if is_message_screen(self.screen) && !is_message_screen(next) {
+            self.message_flow = MessageFlow::default();
+        }
+        if next == Screen::MessageMenu && self.screen != Screen::MessageMenu {
+            self.message_flow = MessageFlow::default();
+        }
+        if (self.transfer.rbf_replacement || self.transfer.rbf_original.is_some())
+            && next != Screen::Review
+            && next != Screen::QrExport
+        {
+            self.clear_rbf();
+        }
         if self.screen == Screen::Reveal && next != Screen::Reveal {
             self.setup = Setup::default();
         }
@@ -603,6 +978,9 @@ impl Controller {
                     let risk = match self.screen {
                         Screen::Receive | Screen::SharedReceive => {
                             "MAINNET · Deposits are real bitcoin. Verify this address independently."
+                        }
+                        Screen::MessageReview | Screen::MessageSigned => {
+                            "MAINNET · A message signature is not a payment. It proves control of this address for the exact text."
                         }
                         Screen::Review
                         | Screen::PrivateHome
@@ -683,6 +1061,25 @@ impl Controller {
     }
     pub fn cancel(&mut self) {
         self.optical.scan = None;
+        if self.pending == Some(Prompt::MessageSign) {
+            self.message_flow.approval = None;
+            self.message_flow.signature.clear();
+        } else if matches!(
+            self.pending,
+            Some(Prompt::MessageAddress | Prompt::MessageText | Prompt::MessageSignature)
+        ) {
+            self.message_flow = MessageFlow::default();
+        }
+        let cancel_rbf = self.transfer.rbf_replacement || self.transfer.rbf_original.is_some();
+        let cancel_cpfp = self.transfer.cpfp_mode;
+        let return_to_send =
+            (cancel_rbf || cancel_cpfp) && matches!(self.screen, Screen::Review | Screen::QrExport);
+        if cancel_rbf {
+            self.clear_rbf();
+        }
+        if cancel_cpfp {
+            self.clear_cpfp();
+        }
         if matches!(
             self.pending,
             Some(Prompt::NewPassword | Prompt::RepeatPassword | Prompt::Passphrase)
@@ -698,7 +1095,13 @@ impl Controller {
                 self.setup = Setup::default();
             }
         }
+        let cancel_bsms = self.pending == Some(Prompt::ShareBsmsToken);
         self.pending = None;
+        self.pending_prompt_id = None;
+        self.clear_pending_biometric();
+        if cancel_bsms {
+            self.shared.pending_bsms_dat = None;
+        }
         self.clear_private_pending();
         self.personal_route.pending = None;
         self.importing = None;
@@ -706,15 +1109,31 @@ impl Controller {
         self.incoming.zeroize();
         self.outgoing.zeroize();
         self.picker_draft = None;
+        if return_to_send {
+            self.go(Screen::Send);
+        }
     }
     pub fn answer(&mut self, value: &str) -> Effect {
         let Some(prompt) = self.pending.take() else {
             return Effect::None;
         };
+        self.pending_prompt_id = None;
+        self.clear_pending_biometric();
+        let failed_rbf_rate = prompt == Prompt::Rate && self.transfer.rbf_replacement;
+        let failed_cpfp_rate = prompt == Prompt::Rate && self.transfer.cpfp_mode;
         self.message.clear();
         self.warning.clear();
         let result = self.respond(prompt, value);
-        if result.is_err() && matches!(self.screen, Screen::Welcome | Screen::Restore) {
+        if failed_rbf_rate && result.is_err() {
+            self.clear_rbf();
+        }
+        if failed_cpfp_rate && result.is_err() {
+            self.clear_cpfp();
+        }
+        if result.is_err()
+            && prompt != Prompt::AccountIndex
+            && matches!(self.screen, Screen::Welcome | Screen::Restore)
+        {
             self.setup = Setup::default();
             self.incoming.zeroize();
         }
@@ -736,6 +1155,55 @@ impl Controller {
         let result = self.import(kind, bytes);
         self.finish(result)
     }
+    pub(crate) fn clear_rbf(&mut self) {
+        let was_rbf = self.transfer.rbf_replacement || self.transfer.rbf_original.is_some();
+        self.transfer.rbf_replacement = false;
+        self.transfer.rbf_original = None;
+        if was_rbf {
+            self.transfer.draft = None;
+            self.transfer.reviewed = None;
+        }
+    }
+    pub(crate) fn clear_cpfp(&mut self) {
+        let active = self.transfer.cpfp_mode
+            || self.transfer.cpfp_parent.is_some()
+            || self.transfer.cpfp_parent_output_index.is_some()
+            || self.transfer.cpfp_expected_parent_txid.is_some()
+            || self.transfer.cpfp_server_checked
+            || self.transfer.cpfp_exported;
+        if !active {
+            return;
+        }
+        if !self.transfer.cpfp_exported
+            && let (Some(parent), Some(index), Some(child)) = (
+                self.transfer.cpfp_parent.as_ref(),
+                self.transfer.cpfp_parent_output_index,
+                self.transfer.draft.as_ref(),
+            )
+            && let Some(session) = self.wallet.as_mut()
+            && let Ok(details) = parent.transaction_details()
+            && let Some(output) = details.outputs.get(index)
+        {
+            let _ = session.release_cpfp_reservation(
+                &format!("{}:{}", parent.transaction_id(), output.index),
+                &child.transaction_id(),
+            );
+        }
+        self.transfer.cpfp_mode = false;
+        self.transfer.cpfp_parent = None;
+        self.transfer.cpfp_parent_output_index = None;
+        self.transfer.cpfp_expected_parent_txid = None;
+        self.transfer.cpfp_server_checked = false;
+        self.transfer.cpfp_exported = false;
+        self.transfer.draft = None;
+        self.transfer.reviewed = None;
+        self.transfer.destination.clear();
+        self.transfer.amount = 0;
+        self.transfer.inputs.clear();
+        self.transfer.data_scripts.clear();
+        self.transfer.rbf_replacement = false;
+        self.transfer.rbf_original = None;
+    }
     pub(crate) fn ask(
         &mut self,
         which: Prompt,
@@ -745,6 +1213,11 @@ impl Controller {
         initial: &str,
     ) -> Effect {
         self.pending = Some(which);
+        self.clear_pending_biometric();
+        let biometric_request =
+            (self.bio_full && field == "password" && which.uses_wallet_password())
+                .then(|| self.allocate_biometric_id());
+        self.pending_prompt_id = biometric_request;
         Effect::Prompt {
             title: if harbor_net::MAINNET {
                 format!("Mainnet · {title}")
@@ -754,7 +1227,8 @@ impl Controller {
             detail: detail.into(),
             field: field.into(),
             initial: initial.into(),
-            biometric: self.bio_full && field == "password" && which.uses_wallet_password(),
+            biometric: biometric_request.is_some(),
+            biometric_request,
         }
     }
     pub(crate) fn load(&mut self, kind: Import) -> Effect {
@@ -782,6 +1256,14 @@ impl Controller {
     fn action(&mut self, id: i32) -> Result<Effect> {
         use Screen::*;
         if id == action::BACK {
+            if self.screen == Review
+                && (self.transfer.rbf_replacement || self.transfer.rbf_original.is_some())
+            {
+                self.clear_rbf();
+            }
+            if self.screen == Review && self.transfer.cpfp_mode {
+                self.clear_cpfp();
+            }
             if matches!(self.screen, Welcome | Locked) {
                 return Ok(Effect::Exit);
             }
@@ -797,6 +1279,10 @@ impl Controller {
                 QrExport => self.optical_return(),
                 Reveal | RevealWarning => Account,
                 PrivateHome => Home,
+                MessageMenu => Home,
+                MessageSigned | MessageVerified => MessageMenu,
+                MessageReview => MessageMenu,
+                MessageAddresses => MessageReview,
                 Mobile | Backend | Provider | Overnight => Network,
                 Switch => Backend,
                 Trust => Checkpoint,
@@ -833,6 +1319,14 @@ impl Controller {
             return self.setup_action(id);
         }
         if (10..=14).contains(&id) {
+            if self.screen == Review
+                && (self.transfer.rbf_replacement || self.transfer.rbf_original.is_some())
+            {
+                self.clear_rbf();
+            }
+            if self.screen == Review && self.transfer.cpfp_mode {
+                self.clear_cpfp();
+            }
             self.go([Home, Receive, Send, Coins, Settings][(id - 10) as usize]);
             self.foreground();
             return Ok(Effect::None);
@@ -848,12 +1342,25 @@ impl Controller {
         match self.screen {
             QrExport => return self.optical_action(id),
             Fiat => return self.fiat_action(id),
-            Review | SharedReview if id == 204 => return self.optical_open(airgap::Format::Ur),
-            Review | SharedReview if id == 205 => return self.optical_open(airgap::Format::Bbqr),
+            Review | SharedReview if id == 204 => {
+                if self.transfer.cpfp_mode {
+                    self.transfer.cpfp_exported = true;
+                }
+                return self.optical_open(airgap::Format::Ur);
+            }
+            Review | SharedReview if id == 205 => {
+                if self.transfer.cpfp_mode {
+                    self.transfer.cpfp_exported = true;
+                }
+                return self.optical_open(airgap::Format::Bbqr);
+            }
+            Send if id == 202 => {
+                self.clear_rbf();
+                return Ok(self.scan(airgap::Kind::Payment));
+            }
             Review | SharedReview | Send | SharedHome if id == 203 => {
                 return Ok(self.scan(airgap::Kind::Psbt));
             }
-            Send if id == 202 => return Ok(self.scan(airgap::Kind::Payment)),
             PeerData => return self.peer_data_action(id),
             Friends | FriendEdit => return self.friend_action(id),
             PrivateRoute => return self.route_action(id),
@@ -868,6 +1375,7 @@ impl Controller {
             Home => match id {
                 139 => self.go(SharedHome),
                 250 => self.go(PrivateHome),
+                251 => self.go(MessageMenu),
                 35 => return self.start_sync(),
                 36 => self.go(Network),
                 x if x >= 1000 => {
@@ -914,6 +1422,9 @@ impl Controller {
                     return Ok(Effect::Copy { value: address });
                 }
             }
+            MessageMenu | MessageAddresses | MessageReview | MessageSigned | MessageVerified => {
+                return self.message_action(id);
+            }
             Send | Review | Signed | Coins | Coin | Release | Raw | Publish => {
                 return self.transfer_action(id);
             }
@@ -926,10 +1437,10 @@ impl Controller {
         if wallet_state::EXTERNAL_MAINNET_SIGNER_ONLY
             && matches!(
                 (self.screen, id),
-                (Welcome, 20 | 26 | 27)
+                (Welcome, 20 | 26 | 27 | 30)
                     | (ElectrumSeed, 3 | 4)
                     | (MultisigIntro, 3)
-                    | (Restore, 23 | 28)
+                    | (Restore, 23 | 26 | 28)
             )
         {
             return Err(Invalid(
@@ -937,10 +1448,23 @@ impl Controller {
             ));
         }
         match (self.screen,id){
-            (Locked,4) if self.bio=>Ok(Effect::Biometric{op:"unlock".into()}),
+            (Locked,4) if self.bio => {
+                let request_id = self.request_biometric(BiometricPurpose::Unlock);
+                Ok(Effect::BiometricRequest {
+                    op: "unlock".into(),
+                    request_id,
+                })
+            }
             (Locked,3)=>Ok(self.ask(Prompt::Unlock,"Unlock Harbor","Wallet password","password","")),
             (Locked,5)=>Ok(self.scan(airgap::Kind::WalletPassword)),
             (Restore,201)=>Ok(self.scan(airgap::Kind::Account)),
+            (Welcome,30)|(Restore,26)=>Ok(self.ask(
+                Prompt::AccountIndex,
+                "BIP84 account index",
+                "Enter an account index from 0 through 2,147,483,647. Harbor hardens it in m/84'/<coin type>'/<index>'. Account 0 is the default.",
+                "number",
+                &self.setup.account_index.to_string(),
+            )),
             (Welcome,26)=>{self.go(ElectrumSeed);Ok(Effect::None)}
             (Welcome,27)=>{self.go(MultisigIntro);Ok(Effect::None)}
             (MultisigIntro,3)=>{self.go(ElectrumSeed);Ok(Effect::None)}
@@ -955,7 +1479,8 @@ impl Controller {
                 Ok(self.ask(Prompt::Recovery,"Electrum recovery phrase","Native Electrum SegWit words. Never reuse a funded seed.","words",""))
             }
             (Welcome,20)=>{
-                self.setup=Setup{words:Zeroizing::new(wallet_keys::generate_mnemonic()?),..Default::default()};
+                let account_index = self.setup.account_index;
+                self.setup=Setup{words:Zeroizing::new(wallet_keys::generate_mnemonic()?),account_index,..Default::default()};
                 self.go(Backup);
                 Ok(Effect::None)
             }
@@ -968,7 +1493,11 @@ impl Controller {
                 self.setup.remaining=2;
                 self.challenge()
             }
-            (Restore,23)=>{self.setup=Setup::default();Ok(self.ask(Prompt::Recovery,"BIP39 recovery phrase","Use a dedicated wallet. Never enter a recovery phrase from a funded wallet.","words",""))},
+            (Restore,23)=>{
+                let account_index = self.setup.account_index;
+                self.setup=Setup{account_index,..Default::default()};
+                Ok(self.ask(Prompt::Recovery,"BIP39 recovery phrase","Use a dedicated wallet. Never enter a recovery phrase from a funded wallet.","words",""))
+            },
             (Restore,24)=>Ok(self.load(Import::Wallet)),
             (Restore,25)=>Ok(self.load(Import::Descriptor)),
             _=>Ok(Effect::None)
@@ -1018,6 +1547,13 @@ impl Controller {
             }
             return self.import(kind, wire);
         }
+        if self.transfer.cpfp_mode {
+            self.go(if self.transfer.draft.is_some() {
+                Screen::Review
+            } else {
+                Screen::Send
+            });
+        }
         Ok(Effect::None)
     }
     pub(crate) fn watch_input(&mut self, input: &str) -> Result<Effect> {
@@ -1041,8 +1577,12 @@ impl Controller {
         match p {
             EnrollBiometry => {
                 self.outgoing = self.session()?.wallet_password_grant(value)?;
-                Ok(Effect::Biometric {
+                let request_id = self.request_biometric(BiometricPurpose::Enroll {
+                    screen: self.screen,
+                });
+                Ok(Effect::BiometricRequest {
                     op: "enroll".into(),
+                    request_id,
                 })
             }
             RevealPassword => {
@@ -1081,9 +1621,22 @@ impl Controller {
                 self.setup = Setup {
                     words: Zeroizing::new(value.trim().into()),
                     electrum: self.setup.electrum,
+                    account_index: self.setup.account_index,
                     ..Default::default()
                 };
                 Ok(self.ask(Passphrase,if self.setup.electrum{"Electrum seed extension"}else{"BIP39 passphrase"},"Leave blank if this wallet had no additional passphrase. A different entry opens a different wallet.","password",""))
+            }
+            AccountIndex => {
+                let account_index = value.trim().parse::<u32>().map_err(|_| {
+                    Invalid("Enter a BIP84 account index from 0 through 2,147,483,647.")
+                })?;
+                if account_index & (1 << 31) != 0 {
+                    return Err(Invalid(
+                        "Enter a BIP84 account index from 0 through 2,147,483,647.",
+                    ));
+                }
+                self.setup.account_index = account_index;
+                Ok(Effect::None)
             }
             Passphrase => {
                 if value.len() > 512 {
@@ -1092,7 +1645,8 @@ impl Controller {
                 if self.setup.electrum {
                     wallet_keys::restore_electrum_mnemonic(&self.setup.words, value)?;
                 } else {
-                    wallet_keys::restore_mnemonic(&self.setup.words, value)?;
+                    wallet_keys::restore_mnemonic(&self.setup.words, value)?
+                        .account_at(self.setup.account_index)?;
                 }
                 self.setup.pass = Zeroizing::new(value.into());
                 self.password()
@@ -1128,9 +1682,10 @@ impl Controller {
                         passphrase: &self.setup.pass,
                     }
                 } else if self.setup.descriptor.is_empty() {
-                    Creation::Software {
+                    Creation::SoftwareAt {
                         words: &self.setup.words,
                         passphrase: &self.setup.pass,
+                        account_index: self.setup.account_index,
                     }
                 } else {
                     Creation::Watch {
@@ -1145,6 +1700,11 @@ impl Controller {
                 self.open(Session::import_backup(&self.root, &backup, value)?)
             }
             Destination | Amount | Rate | Sign | Label | RawHex => self.transfer_input(p, value),
+            Txid if self.transfer.cpfp_mode => self.transfer_input(p, value),
+            MessageAddress => self.message_address_input(value),
+            MessageText => self.message_text_input(value),
+            MessageSignature => self.message_signature_input(value),
+            MessageSign => self.message_sign_input(value),
             FiatRate(currency) => self.fiat_input(currency, value),
             PeerRead(task) => self.peer_data_input(task, value),
             Friend(which) => self.friend_input(which, value),
@@ -1162,16 +1722,219 @@ impl Controller {
             | TowerAuthorize
             | TowerCancel
             | VaultRegister => self.tower_input(p, value),
-            ShareKey | ShareMember | ShareThreshold | ShareDescriptor | ShareCompare
-            | ShareConfirm | ShareTo | ShareAmount | ShareFee | ShareSign | SharePaste => {
-                self.shared_input(p, value)
-            }
+            ShareKey | ShareMember | ShareBsmsToken | ShareThreshold | ShareDescriptor
+            | ShareCompare | ShareConfirm | ShareTo | ShareAmount | ShareFee | ShareSign
+            | SharePaste => self.shared_input(p, value),
             PrivateCode | PrivateLabel | PrivateAmount | PrivatePassword => {
                 self.private_input(p, value)
             }
             _ => self.settings_input(p, value),
         }
     }
+
+    fn message_action(&mut self, id: i32) -> Result<Effect> {
+        use Screen::*;
+        match (self.screen, id) {
+            (MessageMenu, 252) => self.begin_message_sign(),
+            (MessageMenu, 253) => self.begin_message_verify(),
+            (MessageReview, 254) => {
+                self.page_number = 0;
+                self.go(MessageAddresses);
+                Ok(Effect::None)
+            }
+            (MessageReview, action::PRIMARY) => {
+                let approval = wallet_keys::approve_bip322_message(
+                    &self.message_flow.address,
+                    self.message_flow.message.as_bytes(),
+                    true,
+                )?;
+                self.message_flow.approval = Some(approval);
+                Ok(self.ask(
+                    Prompt::MessageSign,
+                    "Sign this message",
+                    "After confirming the exact address and message, enter your wallet password to sign on this phone.",
+                    "password",
+                    "",
+                ))
+            }
+            (MessageAddresses, 2198) => {
+                self.message_flow.branch = 1 - self.message_flow.branch;
+                self.page_number = 0;
+                Ok(Effect::None)
+            }
+            (MessageAddresses, 2200..=2219) => {
+                let session = self.session()?;
+                let last = if self.message_flow.branch == 0 {
+                    session.book().receive
+                } else {
+                    session.book().change
+                };
+                let page_offset = self
+                    .page_number
+                    .checked_mul(20)
+                    .and_then(|offset| offset.checked_add((id - 2200) as usize))
+                    .and_then(|offset| u32::try_from(offset).ok())
+                    .ok_or(Invalid("Address is no longer available."))?;
+                let index = last
+                    .checked_sub(page_offset)
+                    .ok_or(Invalid("Address is no longer available."))?;
+                let branch = self.message_flow.branch;
+                let address = session.account().address(branch, index)?;
+                self.message_flow.index = index;
+                self.message_flow.address = address;
+                self.go(MessageReview);
+                Ok(Effect::None)
+            }
+            (MessageSigned, action::PRIMARY) => Ok(Effect::Copy {
+                value: self.message_flow.signature.clone(),
+            }),
+            (MessageSigned, action::SECONDARY) => Ok(self.save(
+                "harbor-bip322-signature.txt",
+                self.message_flow.signature.as_bytes().to_vec(),
+            )),
+            (MessageVerified, action::PRIMARY) => {
+                self.go(MessageMenu);
+                Ok(Effect::None)
+            }
+            _ => Ok(Effect::None),
+        }
+    }
+
+    fn begin_message_sign(&mut self) -> Result<Effect> {
+        if wallet_state::EXTERNAL_MAINNET_SIGNER_ONLY {
+            return Err(Invalid(
+                "This Mainnet profile uses an external signer; phone message signing is unavailable.",
+            ));
+        }
+        let (address, index) = {
+            let session = self.session()?;
+            if !session.book().local {
+                return Err(Invalid(
+                    "This wallet is watch-only. Import a signing device’s message proof to verify it.",
+                ));
+            }
+            let index = session.book().receive;
+            (session.account().address(0, index)?, index)
+        };
+        self.message_flow = MessageFlow {
+            mode: Some(MessageMode::Sign),
+            branch: 0,
+            index,
+            address,
+            ..Default::default()
+        };
+        Ok(self.ask(
+            Prompt::MessageText,
+            "Message to sign",
+            "Enter the exact UTF-8 text. Harbor will show the address and message for review before signing.",
+            "long",
+            "",
+        ))
+    }
+
+    fn begin_message_verify(&mut self) -> Result<Effect> {
+        self.message_flow = MessageFlow {
+            mode: Some(MessageMode::Verify),
+            ..Default::default()
+        };
+        Ok(self.ask(
+            Prompt::MessageAddress,
+            "Address to verify",
+            "Paste a Bitcoin address for the active network. BIP322 simple supports native P2WPKH and Taproot key-path addresses.",
+            "text",
+            "",
+        ))
+    }
+
+    fn message_address_input(&mut self, value: &str) -> Result<Effect> {
+        if self.message_flow.mode != Some(MessageMode::Verify) {
+            return Err(Invalid("Start a message verification first."));
+        }
+        let address = value.trim();
+        if address.is_empty() || address.len() > 90 {
+            return Err(Invalid("Enter a valid address for the active network."));
+        }
+        wallet_keys::address_to_script_pubkey(address)
+            .map_err(|_| Invalid("Address is invalid for the active network."))?;
+        self.message_flow.address = address.to_owned();
+        Ok(self.ask(
+            Prompt::MessageText,
+            "Message to verify",
+            "Paste the exact original UTF-8 message. Whitespace and line breaks are part of the message.",
+            "long",
+            "",
+        ))
+    }
+
+    fn message_text_input(&mut self, value: &str) -> Result<Effect> {
+        if value.len() > 16 * 1024 {
+            return Err(Invalid("Message is over Harbor’s 16 KiB review limit."));
+        }
+        self.message_flow.message = Zeroizing::new(value.to_owned());
+        match self.message_flow.mode {
+            Some(MessageMode::Sign) => {
+                self.go(Screen::MessageReview);
+                Ok(Effect::None)
+            }
+            Some(MessageMode::Verify) => Ok(self.ask(
+                Prompt::MessageSignature,
+                "BIP322 signature",
+                "Paste the complete `smp` signature. Legacy prefixless simple signatures are also accepted.",
+                "long",
+                "",
+            )),
+            None => Err(Invalid("Start a message signing or verification flow first.")),
+        }
+    }
+
+    fn message_signature_input(&mut self, value: &str) -> Result<Effect> {
+        if self.message_flow.mode != Some(MessageMode::Verify) {
+            return Err(Invalid("Start a message verification first."));
+        }
+        let signature = value.trim();
+        if signature.len() > 8192 {
+            return Err(Invalid(
+                "BIP322 signature is over the supported size limit.",
+            ));
+        }
+        self.message_flow.signature = signature.to_owned();
+        self.message_flow.outcome = Some(
+            match wallet_keys::verify_bip322_simple(
+                &self.message_flow.address,
+                self.message_flow.message.as_bytes(),
+                &self.message_flow.signature,
+            ) {
+                Ok(true) => MessageOutcome::Valid,
+                Ok(false) => MessageOutcome::Invalid,
+                Err(error) => MessageOutcome::CannotVerify(error.to_string()),
+            },
+        );
+        self.go(Screen::MessageVerified);
+        Ok(Effect::None)
+    }
+
+    fn message_sign_input(&mut self, password: &str) -> Result<Effect> {
+        if self.message_flow.mode != Some(MessageMode::Sign) {
+            return Err(Invalid("Start a message signing flow first."));
+        }
+        let approval = self
+            .message_flow
+            .approval
+            .as_ref()
+            .ok_or(Invalid("Review the address and message before signing."))?;
+        let signature = self.session()?.sign_bip322_message(
+            &self.message_flow.address,
+            self.message_flow.branch,
+            self.message_flow.index,
+            self.message_flow.message.as_bytes(),
+            approval,
+            password,
+        )?;
+        self.message_flow.signature = signature;
+        self.go(Screen::MessageSigned);
+        Ok(Effect::None)
+    }
+
     fn import(&mut self, kind: Import, bytes: Vec<u8>) -> Result<Effect> {
         match kind {
             Import::Invitation => self.preview_invite(&Zeroizing::new(bytes)),

@@ -45,6 +45,29 @@ const REORG_BIP_LOG_LIMIT: u64 = 16 * 1024 * 1024;
 const REORG_BIP_SCAN_LOG_LIMIT: u64 = 64 * 1024 * 1024;
 const BIP352_HISTORICAL_BATCH_MAX_BLOCKS: usize = 256;
 const BIP352_HISTORICAL_BATCH_SOFT_BYTES: usize = wallet_state::inbox::MAX_MESSAGE - 64 * 1024;
+// A wallet can watch many scripts and one tx may legitimately appear in more
+// than one script history. Bound cumulative provider work independently from
+// the distinct transaction map so repeated/overlapping histories cannot make
+// a scan consume unbounded CPU and bandwidth.
+const MAX_TOTAL_HISTORY_ENTRIES: usize = 1_000_000;
+const MAX_TOTAL_HISTORY_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn account_history_entries(total: &mut usize, batch: usize) -> Result<()> {
+    let next = total.checked_add(batch).ok_or(Error::Limit)?;
+    if next > MAX_TOTAL_HISTORY_ENTRIES {
+        return Err(Error::Limit);
+    }
+    *total = next;
+    Ok(())
+}
+
+fn check_history_response_bytes(start: u64, current: u64) -> Result<()> {
+    let total = current.checked_sub(start).ok_or(Error::Limit)?;
+    if total > MAX_TOTAL_HISTORY_RESPONSE_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct Bip352ReplayCursor {
@@ -896,10 +919,15 @@ pub(super) fn electrum<S: Read + Write>(
         return Err(Error::Fork);
     }
     let mut transactions = BTreeMap::<Txid, u32>::new();
+    let mut total_history_entries = 0usize;
+    let history_response_bytes_start = rpc.received_bytes();
     for (i, script) in watch.scripts.keys().enumerate() {
         gate.check()?;
         let bytes = hex::decode(script).map_err(|_| Error::Stale)?;
-        for entry in rpc.script_history(&bytes)? {
+        let entries = rpc.script_history(&bytes)?;
+        account_history_entries(&mut total_history_entries, entries.len())?;
+        check_history_response_bytes(history_response_bytes_start, rpc.received_bytes())?;
+        for entry in entries {
             // An unconfirmed reply must never become spendable.
             if entry.height <= 0 {
                 continue;
@@ -1063,6 +1091,41 @@ fn finish_header_candidate(
             reorg: None,
             fork: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod history_budget_tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_electrum_history_budget_is_bounded_and_checked() {
+        let mut total = MAX_TOTAL_HISTORY_ENTRIES - 1;
+        assert!(account_history_entries(&mut total, 1).is_ok());
+        assert_eq!(total, MAX_TOTAL_HISTORY_ENTRIES);
+
+        assert!(matches!(
+            account_history_entries(&mut total, 1),
+            Err(Error::Limit)
+        ));
+        assert_eq!(total, MAX_TOTAL_HISTORY_ENTRIES);
+
+        let mut overflow = usize::MAX;
+        assert!(matches!(
+            account_history_entries(&mut overflow, 1),
+            Err(Error::Limit)
+        ));
+        assert_eq!(overflow, usize::MAX);
+
+        assert!(check_history_response_bytes(10, 10 + MAX_TOTAL_HISTORY_RESPONSE_BYTES).is_ok());
+        assert!(matches!(
+            check_history_response_bytes(10, 11 + MAX_TOTAL_HISTORY_RESPONSE_BYTES),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            check_history_response_bytes(11, 10),
+            Err(Error::Limit)
+        ));
     }
 }
 
@@ -1484,12 +1547,27 @@ pub(super) fn filters(
     let (mut blocks, tip, mut primary, mut check) = if cfg.discover_filters {
         status.update(root, "Finding a block peer through Tor…", true, false)?;
         let mut selected = super::discovery::discover_block(router, cfg.discover_filters)?;
-        let sync = headers(root, status, history, &mut selected.client, gate)?;
-        if sync.reorg.is_some() {
-            // Filter-only sync has no validated branch UTXO state to replay.
-            // Keep the current history and wallet anchor intact until that
-            // source can perform the same full replacement transaction.
-            return Err(Error::Fork);
+        if reorg_replay_pending(history)? {
+            let input = BlockInput::PeerRef(&mut selected.client);
+            validated_blocks(root, watch, status, history, input, gate)?;
+            if reorg_replay_pending(history)? {
+                return Ok(());
+            }
+        }
+        let mut recoveries = 0;
+        loop {
+            let sync = headers(root, status, history, &mut selected.client, gate)?;
+            if sync.reorg.is_none() {
+                break;
+            }
+            let mut input = BlockInput::PeerRef(&mut selected.client);
+            if !recover_reorg_candidate(root, watch, status, history, sync, &mut input, gate)? {
+                return Ok(());
+            }
+            recoveries += 1;
+            if recoveries == 2 {
+                return Ok(());
+            }
         }
         let tip = history.height();
         status.tip = tip;
@@ -1504,9 +1582,27 @@ pub(super) fn filters(
         (selected.client, tip, primary, check)
     } else {
         let mut blocks = connect(router, Role::Block, &cfg.block_peer)?;
-        let sync = headers(root, status, history, &mut blocks, gate)?;
-        if sync.reorg.is_some() {
-            return Err(Error::Fork);
+        if reorg_replay_pending(history)? {
+            let input = BlockInput::PeerRef(&mut blocks);
+            validated_blocks(root, watch, status, history, input, gate)?;
+            if reorg_replay_pending(history)? {
+                return Ok(());
+            }
+        }
+        let mut recoveries = 0;
+        loop {
+            let sync = headers(root, status, history, &mut blocks, gate)?;
+            if sync.reorg.is_none() {
+                break;
+            }
+            let mut input = BlockInput::PeerRef(&mut blocks);
+            if !recover_reorg_candidate(root, watch, status, history, sync, &mut input, gate)? {
+                return Ok(());
+            }
+            recoveries += 1;
+            if recoveries == 2 {
+                return Ok(());
+            }
         }
         let tip = history.height();
         status.tip = tip;
@@ -1659,6 +1755,7 @@ pub(super) fn personal_blocks(
 
 enum BlockInput<'a> {
     Peer(Peer),
+    PeerRef(&'a mut Peer),
     Api(Provider, &'a mut Router),
     #[cfg(all(test, feature = "regtest"))]
     Fixture(&'a BTreeMap<u32, Block>),
@@ -2540,6 +2637,12 @@ fn rebuild_state(
                     }
                     Block::parse(&pending.pop_front().ok_or(Error::Proof)?)?
                 }
+                BlockInput::PeerRef(peer) => {
+                    if pending.is_empty() {
+                        pending = fetch_from_chain(peer, &candidate, height, through)?;
+                    }
+                    Block::parse(&pending.pop_front().ok_or(Error::Proof)?)?
+                }
                 BlockInput::Api(api, router) => {
                     let expected = candidate
                         .at_height(height)
@@ -2721,6 +2824,47 @@ fn rebuild_state(
     Ok(true)
 }
 
+/// Rebuild and replay a competing branch before a light-filter pass can use
+/// it. `Ok(false)` means the replacement or wallet replay is still resumable;
+/// callers must stop this pass and let the next sync continue from durable
+/// state. A filter peer is never allowed to make a branch canonical by itself.
+fn recover_reorg_candidate(
+    root: &Path,
+    watch: &mut Watch,
+    status: &mut Status,
+    history: &mut History,
+    sync: HeaderSync,
+    input: &mut BlockInput<'_>,
+    gate: &Gate,
+) -> Result<bool> {
+    let candidate = sync.reorg.ok_or(Error::Fork)?;
+    let common_fork = sync.fork.ok_or(Error::Fork)?;
+    let target = Anchor {
+        height: candidate.tip().height,
+        hash: candidate.tip().hash.to_string(),
+    };
+    let rebuilt = {
+        let mut runtime = ScanRuntime { root, status, gate };
+        rebuild_state(&mut runtime, watch, history, candidate, common_fork, input)?
+    };
+    if !rebuilt {
+        return Ok(false);
+    }
+    if history.anchor(target.height)? != target {
+        return Err(Error::Fork);
+    }
+    if !replay_pending_reorg(root, watch, status, history, input, gate)? {
+        return Err(Error::Fork);
+    }
+    // A pending BIP352 replay must finish through the validated block path
+    // before a filter pass can advance the wallet's visible scan cursor.
+    Ok(!reorg_replay_pending(history)?)
+}
+
+fn reorg_replay_pending(history: &History) -> Result<bool> {
+    Ok(history.dir.join(REORG_REPLAY_FILE).try_exists()?)
+}
+
 fn save_reorg_known(
     path: &Path,
     state: &db::State,
@@ -2869,6 +3013,12 @@ fn validated_block(
     let expected = headers.at_height(height).ok_or(Error::Fork)?.hash;
     let block = match input {
         BlockInput::Peer(peer) => {
+            if pending.is_empty() {
+                *pending = fetch_from_chain(peer, headers, height, through)?;
+            }
+            Block::parse(&pending.pop_front().ok_or(Error::Proof)?)?
+        }
+        BlockInput::PeerRef(peer) => {
             if pending.is_empty() {
                 *pending = fetch_from_chain(peer, headers, height, through)?;
             }
@@ -3121,22 +3271,16 @@ fn validated_blocks(
     } else {
         let sync = match &mut input {
             BlockInput::Peer(peer) => headers(root, status, history, peer, gate)?,
+            BlockInput::PeerRef(peer) => headers(root, status, history, peer, gate)?,
             BlockInput::Api(api, router) => api_headers(root, status, history, api, router, gate)?,
             #[cfg(all(test, feature = "regtest"))]
             BlockInput::Fixture(_) => return Err(Error::Config),
         };
-        if let Some(candidate) = sync.reorg {
-            let fork = sync.fork.ok_or(Error::Fork)?;
-            let rebuilt = {
-                let mut runtime = ScanRuntime { root, status, gate };
-                rebuild_state(&mut runtime, watch, history, candidate, fork, &mut input)?
-            };
-            if !rebuilt {
-                return Ok(());
-            }
-            replayed = replay_pending_reorg(root, watch, status, history, &mut input, gate)?;
+        if sync.reorg.is_some() {
+            replayed =
+                recover_reorg_candidate(root, watch, status, history, sync, &mut input, gate)?;
             if !replayed {
-                return Err(Error::Fork);
+                return Ok(());
             }
             history.height()
         } else {
@@ -3238,6 +3382,12 @@ fn validated_blocks(
                     }
                     Block::parse(&pending.pop_front().ok_or(Error::Proof)?)?
                 }
+                BlockInput::PeerRef(node) => {
+                    if pending.is_empty() {
+                        pending = fetch(node, history, h, through)?;
+                    }
+                    Block::parse(&pending.pop_front().ok_or(Error::Proof)?)?
+                }
                 BlockInput::Api(api, router) => {
                     let hash = api.block_hash(router, h)?;
                     let wire = api.block_bytes(router, &hash)?;
@@ -3302,6 +3452,29 @@ fn validated_blocks(
 mod reorg_locator_tests {
     use super::*;
     use chain::headers::{BlockHeader, HeaderChain};
+    use wallet_state::{Creation, Session};
+
+    #[test]
+    fn pending_reorg_replay_is_detected_before_filter_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create(
+            root.path(),
+            Creation::Software {
+                words: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+                passphrase: "",
+            },
+            "filter reorg replay test",
+        )
+        .unwrap();
+        let watch = session.watch().unwrap();
+        let history = History::load(root.path(), &watch).unwrap();
+        let marker = history.dir.join(REORG_REPLAY_FILE);
+        assert!(!reorg_replay_pending(&history).unwrap());
+        std::fs::write(&marker, b"pending").unwrap();
+        assert!(reorg_replay_pending(&history).unwrap());
+        std::fs::remove_file(marker).unwrap();
+        assert!(!reorg_replay_pending(&history).unwrap());
+    }
 
     fn mine(chain: &HeaderChain, marker: u8) -> BlockHeader {
         let network = Network::Regtest;
@@ -3641,35 +3814,49 @@ mod reorg_end_to_end_tests {
         for (offset, block) in new_blocks.iter().enumerate() {
             source_blocks.insert(offset as u32 + 4, block.clone());
         }
-        let mut input = BlockInput::Fixture(&source_blocks);
+        let old_anchor = history.anchor(history.height()).unwrap();
         let mut status = Status::default();
         let test_gate = gate();
-        let rebuilt = {
-            let mut runtime = ScanRuntime {
-                root: root.path(),
-                status: &mut status,
-                gate: &test_gate,
-            };
-            rebuild_state(
-                &mut runtime,
-                &initial_watch,
-                &mut history,
-                candidate,
-                common,
-                &mut input,
-            )
-            .unwrap()
-        };
-        assert!(rebuilt);
         let mut watch = initial_watch;
-        assert!(
-            replay_pending_reorg(
+        let mut incomplete_blocks = source_blocks.clone();
+        incomplete_blocks.remove(&5);
+        let mut incomplete_input = BlockInput::Fixture(&incomplete_blocks);
+        assert!(matches!(
+            recover_reorg_candidate(
                 root.path(),
                 &mut watch,
                 &mut status,
-                &history,
+                &mut history,
+                HeaderSync {
+                    tip: candidate.tip().height,
+                    reorg: Some(candidate.clone()),
+                    fork: Some(common.clone()),
+                },
+                &mut incomplete_input,
+                &test_gate,
+            ),
+            Err(Error::Proof)
+        ));
+        assert_eq!(history.anchor(history.height()).unwrap(), old_anchor);
+        assert_eq!(
+            db::state_anchor(&history.dir.join("pruned.redb")).unwrap(),
+            old_anchor
+        );
+
+        let mut input = BlockInput::Fixture(&source_blocks);
+        assert!(
+            recover_reorg_candidate(
+                root.path(),
+                &mut watch,
+                &mut status,
+                &mut history,
+                HeaderSync {
+                    tip: candidate.tip().height,
+                    reorg: Some(candidate),
+                    fork: Some(common),
+                },
                 &mut input,
-                &gate(),
+                &test_gate,
             )
             .unwrap()
         );

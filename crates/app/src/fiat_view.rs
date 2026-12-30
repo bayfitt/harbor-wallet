@@ -30,8 +30,7 @@ impl Controller {
             .estimate(sats_per_vbyte, time(), !harbor_net::MAINNET)
         {
             primary.push_str(" · ");
-            primary.push_str(&estimate);
-            primary.push_str("/vB");
+            primary.push_str(&estimate_per_unit(&estimate, "/vB"));
         }
         primary
     }
@@ -208,5 +207,46 @@ impl Controller {
         })?;
         self.message = "Manual price saved.".into();
         Ok(Effect::None)
+    }
+}
+
+fn estimate_per_unit(estimate: &str, unit: &str) -> String {
+    const TEST_NETWORK_LABEL: &str = " (test estimate)";
+    match estimate.strip_suffix(TEST_NETWORK_LABEL) {
+        Some(value) => format!("{value}{unit}{TEST_NETWORK_LABEL}"),
+        None => format!("{estimate}{unit}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fiat_is_opt_in_and_fee_rate_estimate_keeps_its_unit_before_network_context() {
+        let root = tempfile::tempdir().unwrap();
+        let mut controller = Controller::new(root.path());
+
+        assert_eq!(controller.money(1_000_000), "1,000,000 sats");
+        assert_eq!(controller.money_rate(20), "20 sat/vB");
+
+        controller.fiat.preferences.enabled = true;
+        controller
+            .fiat
+            .set_manual(Rate::parse("50000").unwrap(), time());
+
+        let test_label = if harbor_net::MAINNET {
+            ""
+        } else {
+            " (test estimate)"
+        };
+        assert_eq!(
+            controller.money(100_000_000),
+            format!("100,000,000 sats · ≈ 50,000.00 USD{test_label}")
+        );
+        assert_eq!(
+            controller.money_rate(20),
+            format!("20 sat/vB · ≈ 0.01 USD/vB{test_label}")
+        );
     }
 }

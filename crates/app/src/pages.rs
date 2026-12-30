@@ -68,7 +68,20 @@ impl Controller {
                         );
                         page
                     } else {
-                        Page::welcome()
+                        let mut page = Page::welcome();
+                        page.row(
+                            30,
+                            I::Key,
+                            "BIP84 account index",
+                            "Choose the hardened account number for a new or restored BIP39 wallet",
+                            format!(
+                                "m/84'/{}'/{}'",
+                                harbor_net::COIN_TYPE,
+                                self.setup.account_index
+                            ),
+                            0,
+                        );
+                        page
                     }
                 }
                 ElectrumSeed=>Page{heading:"Electrum seed".into(),back:true,intro:"Create a native Electrum SegWit recovery phrase. It uses Electrum’s seed version and key paths. No server connection is needed.".into(),
@@ -80,7 +93,20 @@ impl Controller {
                     primary:"Set up Electrum signer".into(),secondary:"Restore a signer".into(),..Default::default()},
                 Restore => {
                     let mut p=Page{heading:if wallet_state::EXTERNAL_MAINNET_SIGNER_ONLY{"Import a watch-only wallet"}else{"Restore a wallet"}.into(),back:true,banner:if wallet_state::EXTERNAL_MAINNET_SIGNER_ONLY{"This Mainnet profile requires an external signer. Only public descriptors and watch-only backups are accepted."}else{"Use a dedicated wallet only. Never enter a recovery phrase from a funded wallet."}.into(),..Default::default()};
+                    p.banner.push_str("\nSilent Payment receipts and scan progress are not restored. If you use Silent Payments, rescan from your wallet birthday with Blocks or Block API; compact filters cannot find these payments.");
                     if !wallet_state::EXTERNAL_MAINNET_SIGNER_ONLY {
+                        p.row(
+                            26,
+                            I::Key,
+                            "BIP84 account index",
+                            "Used when restoring a BIP39 wallet",
+                            format!(
+                                "m/84'/{}'/{}'",
+                                harbor_net::COIN_TYPE,
+                                self.setup.account_index
+                            ),
+                            0,
+                        );
                         p.row(
                             23,
                             I::Key,
@@ -273,6 +299,14 @@ impl Controller {
                     0,
                 );
                 p.row(
+                    251,
+                    I::Key,
+                    "Sign / Verify Message",
+                    "BIP322 simple · native SegWit and Taproot key path",
+                    "",
+                    0,
+                );
+                p.row(
                     36,
                     I::Block,
                     book.source.name(),
@@ -354,6 +388,9 @@ impl Controller {
                 }
                 p
             }
+            MessageMenu | MessageAddresses | MessageReview | MessageSigned | MessageVerified => {
+                self.message_page()?
+            }
             Receive => {
                 let address = book.address(session.account())?;
                 let mut p = Page {
@@ -426,6 +463,192 @@ impl Controller {
             _ => self.settings_page()?,
         })
     }
+    fn message_page(&self) -> Result<Page> {
+        use Screen::*;
+        let session = self.session()?;
+        let book = session.book();
+        Ok(match self.screen {
+            MessageMenu => {
+                let mut page = heading("Sign / Verify Message");
+                page.unlocked = true;
+                page.intro = "BIP322 simple message proofs for native P2WPKH and Taproot key-path addresses.".into();
+                page.banner = "Legacy message signatures, multisig scripts, Taproot script paths, and hardware signing are not supported here.".into();
+                page.row(
+                    252,
+                    I::Key,
+                    "Sign message on this phone",
+                    if wallet_state::EXTERNAL_MAINNET_SIGNER_ONLY {
+                        "Phone signing is disabled for this Mainnet profile"
+                    } else if book.local {
+                        "Review the exact address and message before entering your wallet password"
+                    } else {
+                        "Unavailable for a watch-only wallet"
+                    },
+                    "",
+                    if book.local && !wallet_state::EXTERNAL_MAINNET_SIGNER_ONLY {
+                        0
+                    } else {
+                        2
+                    },
+                );
+                page.row(
+                    253,
+                    I::Check,
+                    "Verify a message",
+                    "Check a BIP322 simple signature for this network",
+                    "",
+                    0,
+                );
+                page
+            }
+            MessageAddresses => {
+                let branch = self.message_flow.branch;
+                let last = if branch == 0 {
+                    book.receive
+                } else {
+                    book.change
+                };
+                let mut page = heading("Choose signing address");
+                page.intro = "Select an address controlled by this wallet. Harbor will return to the review page before it signs.".into();
+                page.row(
+                    2198,
+                    I::Settings,
+                    "Address chain",
+                    if branch == 0 { "Receive" } else { "Change" },
+                    "Switch",
+                    0,
+                );
+                for (offset, index) in (0..=last)
+                    .rev()
+                    .skip(self.page_number * 20)
+                    .take(20)
+                    .enumerate()
+                {
+                    page.row(
+                        2200 + offset as i32,
+                        if branch == 0 { I::Receive } else { I::Send },
+                        format!(
+                            "{} address #{}",
+                            if branch == 0 { "Receive" } else { "Change" },
+                            index + 1
+                        ),
+                        session.account().address(branch, index)?,
+                        "",
+                        0,
+                    );
+                }
+                paginate(&mut page, self.page_number, last as usize + 1);
+                page
+            }
+            MessageReview => {
+                let mut page = heading("Review message");
+                page.intro = "Read the exact address and UTF-8 message. Signing proves control of this address for these bytes; it does not prove a payment was sent or that funds remain.".into();
+                page.row(
+                    254,
+                    I::Receive,
+                    "Signing address",
+                    self.message_flow.address.as_str(),
+                    "Choose another",
+                    0,
+                );
+                page.value = if self.message_flow.message.is_empty() {
+                    "[empty message]".into()
+                } else {
+                    self.message_flow.message.to_string()
+                };
+                page.caption = format!(
+                    "{} UTF-8 bytes · spaces and line breaks are signed exactly as shown",
+                    self.message_flow.message.len()
+                );
+                page.banner = "This signature is not a transaction and cannot spend coins.".into();
+                page.primary = "Sign reviewed message".into();
+                page.primary_icon = Some(I::Check);
+                page
+            }
+            MessageSigned => {
+                let mut page = heading("Message signed");
+                page.intro =
+                    "BIP322 simple signature. Copy it or save it as a text file for the verifier."
+                        .into();
+                page.row(
+                    0,
+                    I::Receive,
+                    "Address",
+                    self.message_flow.address.as_str(),
+                    "",
+                    0,
+                );
+                page.row(
+                    0,
+                    I::Info,
+                    "Message",
+                    if self.message_flow.message.is_empty() {
+                        "[empty message]"
+                    } else {
+                        self.message_flow.message.as_str()
+                    },
+                    "",
+                    0,
+                );
+                page.value = self.message_flow.signature.clone();
+                page.primary = "Copy signature".into();
+                page.primary_icon = Some(I::Copy);
+                page.secondary = "Save signature".into();
+                page.secondary_icon = Some(I::Folder);
+                page
+            }
+            MessageVerified => {
+                let mut page = heading("Message verification");
+                match self.message_flow.outcome.as_ref() {
+                    Some(crate::model::MessageOutcome::Valid) => {
+                        page.value = "VALID".into();
+                        page.message =
+                            "Valid BIP322 simple signature for this address and exact message."
+                                .into();
+                    }
+                    Some(crate::model::MessageOutcome::Invalid) => {
+                        page.value = "INVALID".into();
+                        page.banner = "The signature does not verify for the supplied address and exact message.".into();
+                    }
+                    Some(crate::model::MessageOutcome::CannotVerify(reason)) => {
+                        page.value = "UNSUPPORTED".into();
+                        page.banner = format!("Harbor could not verify this proof: {reason}");
+                    }
+                    None => {
+                        page.value = "Not verified".into();
+                        page.banner = "No verification result is available.".into();
+                    }
+                }
+                page.row(
+                    0,
+                    I::Receive,
+                    "Address",
+                    self.message_flow.address.as_str(),
+                    "",
+                    0,
+                );
+                page.row(
+                    0,
+                    I::Info,
+                    "Message",
+                    if self.message_flow.message.is_empty() {
+                        "[empty message]"
+                    } else {
+                        self.message_flow.message.as_str()
+                    },
+                    "",
+                    0,
+                );
+                page.value.push('\n');
+                page.value.push_str(&self.message_flow.signature);
+                page.primary = "Verify another message".into();
+                page.primary_icon = Some(I::Scan);
+                page
+            }
+            _ => return Err(Invalid("Message flow is not active.")),
+        })
+    }
+
     pub fn changed(&mut self) -> bool {
         let new = Status::load(&self.root).unwrap_or_default();
         let change = new != self.status;

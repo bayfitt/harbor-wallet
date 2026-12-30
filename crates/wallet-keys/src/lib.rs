@@ -6,6 +6,7 @@
 
 mod bip32;
 mod encoding;
+mod message;
 mod psbt;
 mod secret;
 
@@ -15,10 +16,16 @@ pub use bip32::{
     generate_mnemonic, restore_bip48_multisig_mnemonic, restore_electrum_mnemonic,
     restore_electrum_multisig_mnemonic, restore_mnemonic,
 };
+pub use message::{
+    MessageApproval, approve_bip322_message, sign_bip322_simple,
+    sign_bip322_simple_multisig_account, sign_bip322_simple_with_key, verify_bip322_legacy_for_key,
+    verify_bip322_simple, verify_bip322_simple_for_key,
+};
 pub use psbt::{
-    Payment, Psbt, PsbtReview, ReviewWarning, ReviewWarningReason, ReviewedData, ReviewedOutput,
-    SigningApproval, TaprootSigningInput, TaprootUtxo, Utxo, approve_review, create_psbt,
-    create_taproot_psbt, create_watch_psbt, create_watch_psbt_with_data,
+    Payment, Psbt, PsbtInputDetails, PsbtOutputDetails, PsbtReview, PsbtTransactionDetails,
+    ReviewWarning, ReviewWarningReason, ReviewedData, ReviewedOutput, SigningApproval,
+    TaprootSigningInput, TaprootUtxo, Utxo, approve_review, create_cpfp_child, create_psbt,
+    create_rbf_replacement, create_taproot_psbt, create_watch_psbt, create_watch_psbt_with_data,
     extract_signed_transaction, parse_psbt, review_psbt, review_psbt_with_account, sign_psbt,
     sign_taproot_psbt, verify_psbt_signatures,
 };
@@ -80,6 +87,15 @@ pub enum WalletError {
     ApprovalRequired,
     ApprovalMismatch,
     InvalidSignature,
+    UnsupportedMessageScript,
+    UnsupportedMessageVariant,
+    MessageTooLarge,
+    RbfNotSignaled,
+    AmbiguousChange,
+    ChangeWouldBeDust,
+    UnsupportedFeeBump,
+    UnsupportedCpfp,
+    ParentTxidMismatch,
     InvalidEnvelope,
     AuthenticationFailed,
     CryptoFailure,
@@ -109,6 +125,25 @@ impl std::fmt::Display for WalletError {
             Self::ApprovalRequired => "explicit approval is required before signing",
             Self::ApprovalMismatch => "approval does not match the reviewed transaction",
             Self::InvalidSignature => "transaction signature is invalid",
+            Self::UnsupportedMessageScript => {
+                "BIP322 simple supports only native P2WPKH and Taproot key-path addresses"
+            }
+            Self::UnsupportedMessageVariant => {
+                "BIP322 signature variant is not supported by the simple verifier"
+            }
+            Self::MessageTooLarge => "BIP322 message exceeds the supported size limit",
+            Self::RbfNotSignaled => "original transaction does not explicitly signal BIP125 RBF",
+            Self::AmbiguousChange => {
+                "fee bump requires one unambiguous account-verified change output"
+            }
+            Self::ChangeWouldBeDust => "fee bump would consume or dust the change output",
+            Self::UnsupportedFeeBump => {
+                "fee bump supports only tested PSBTv0 P2WPKH inputs without unknown fields"
+            }
+            Self::UnsupportedCpfp => {
+                "CPFP requires a supported, fully signed PSBTv0 parent without unknown fields"
+            }
+            Self::ParentTxidMismatch => "observed parent txid does not match the signed PSBT",
             Self::InvalidEnvelope => "invalid encrypted wallet secret envelope",
             Self::AuthenticationFailed => "wallet secret authentication failed",
             Self::CryptoFailure => "cryptographic operation failed",

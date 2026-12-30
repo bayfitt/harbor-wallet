@@ -5,8 +5,10 @@
 //! No seed or private account material is serialized by this crate.
 #![forbid(unsafe_code)]
 
+mod bsms;
 mod packet;
-pub use packet::{Input, Output, Packet, Review};
+pub use bsms::{BsmsKeyRecord, BsmsToken};
+pub use packet::{Input, Output, Packet, Review, ReviewedInput};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use wallet_keys::{ElectrumMultisigAccount as Account, ElectrumMultisigKeystore as Signer};

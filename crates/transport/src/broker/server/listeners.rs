@@ -24,13 +24,40 @@ impl Identity {
 }
 
 impl Server {
-    pub(super) async fn local(&self, ip: Ipv4Addr, port: u16) -> io::Result<()> {
-        let udp = UdpSocket::bind((ip, port)).await?;
-        let tcp = TcpListener::bind((ip, port)).await?;
+    pub(super) async fn local(&self, ip: Ipv4Addr, port: u16) -> io::Result<SocketAddr> {
+        let (udp, tcp) = if port == 0 {
+            let mut sockets = None;
+            for _ in 0..16 {
+                // Hold the TCP port while reserving its UDP counterpart. A
+                // close-and-rebind sequence can let another test or process
+                // claim the port between reservation and server startup.
+                let tcp = TcpListener::bind((ip, 0)).await?;
+                let addr = tcp.local_addr()?;
+                match UdpSocket::bind(addr).await {
+                    Ok(udp) => {
+                        sockets = Some((udp, tcp));
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            sockets.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "could not reserve a shared TCP and UDP port",
+                )
+            })?
+        } else {
+            let udp = UdpSocket::bind((ip, port)).await?;
+            let tcp = TcpListener::bind((ip, port)).await?;
+            (udp, tcp)
+        };
+        let addr = tcp.local_addr()?;
         let relay = TlsAcceptor::from(mesh::pinned_server(&self.identity.primary, lan::RELAY)?);
         tokio::spawn(self.clone().datagrams(Arc::new(udp), Permission::Direct));
         tokio::spawn(self.clone().relays(tcp, relay));
-        Ok(())
+        Ok(addr)
     }
     pub(super) async fn wide(&self, ip: Ipv4Addr, port: u16, routes: &Routes) -> io::Result<()> {
         if routes.wireguard.is_some() {

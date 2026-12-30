@@ -1090,3 +1090,10 @@ acceptance or complete Sparrow/Liana/Wasabi/Electrum/Cake/Revault feature
 parity. Companion restore still drops Silent Payment receipts and scan
 progress; the app now warns users to rescan from a birthday using Blocks or
 Block API. These gaps remain outside the claims made by the host test results.
+
+The final committed tree uses source-digest v3, which canonicalizes executable
+intent and ignores access-mode differences from host umasks. The committed
+Debian checkout and a fresh Doran WSL clone produced the same digest. The
+Companion and workspace evidence above records the v2 digest used by those
+completed runs; v3 changes provenance normalization only, not wallet or
+Companion runtime code.

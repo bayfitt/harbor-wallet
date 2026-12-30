@@ -48,7 +48,7 @@ class SourceSnapshotTests(unittest.TestCase):
 
             self.assertEqual(source_digest(source)["sha256"], original)
 
-    def test_digest_normalizes_write_bits_but_binds_executable_bits(self) -> None:
+    def test_digest_normalizes_access_bits_but_binds_executable_intent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "source"
             source.mkdir()
@@ -60,7 +60,11 @@ class SourceSnapshotTests(unittest.TestCase):
             self.assertEqual(source_digest(source)["sha256"], original)
 
             file.chmod(0o544)
-            self.assertNotEqual(source_digest(source)["sha256"], original)
+            executable = source_digest(source)["sha256"]
+            self.assertNotEqual(executable, original)
+
+            file.chmod(0o755)
+            self.assertEqual(source_digest(source)["sha256"], executable)
 
     def test_source_archive_is_reproducible_and_round_trips_to_the_tree_digest(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -6,7 +6,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -77,7 +76,7 @@ def excluded(relative: Path) -> bool:
 
 
 def source_digest(root: Path) -> dict[str, int | str | None]:
-    digest = hashlib.sha256(b"harbor-source-tree-v2\0")
+    digest = hashlib.sha256(b"harbor-source-tree-v3\0")
     file_count = 0
     total_bytes = 0
     paths: list[Path] = []
@@ -113,10 +112,10 @@ def source_digest(root: Path) -> dict[str, int | str | None]:
         elif path.is_file():
             kind = b"file"
             metadata = path.stat()
-            # Build archives may normalize write bits according to the packaging
-            # umask. Keep read and executable bits in the identity, but omit
-            # write permissions because they do not change the build inputs.
-            mode = stat.S_IMODE(metadata.st_mode) & 0o555
+            # Checkout and packaging umasks can change owner/group read modes.
+            # Preserve only executable intent, normalized to one canonical
+            # marker, because scripts can be build inputs but access mode cannot.
+            mode = 0o111 if metadata.st_mode & 0o111 else 0
             size = metadata.st_size
             data = None
         else:

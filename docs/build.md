@@ -127,3 +127,7 @@ The Rust quality workflow runs these same checks. They validate parser and envel
 The GitHub Actions workflow at [`.github/workflows/rust-quality.yml`](../.github/workflows/rust-quality.yml) runs that same matrix on Ubuntu 24.04 with Rust 1.99.1, plus the pinned Kani and Lean checks described in [the proof instructions](../proofs/README.md). These are host-side tests and proofs; they do not sign or install an APK, exercise Android authentication, or establish consensus parity beyond the tests and properties they cover.
 
 The [verification notes](verification.md) describe additional reference tests.
+
+## Reproducible source identity
+
+`scripts/source-tree-digest.py` uses a versioned digest over included paths, file bytes and symlink targets. Version 3 records executable intent with one canonical marker and ignores read/write permission differences, which can vary with a host's umask. Changing a file between executable and non-executable still changes the digest. The source-archive tests verify that an archive round-trips to the same digest. Earlier verification entries record version-2 digests from runs made before this normalization.
